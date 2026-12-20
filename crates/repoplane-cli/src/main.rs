@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{AuthMode, CreateConnection, RunStatus, Selector};
+use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
 
@@ -48,9 +49,10 @@ enum Command {
     /// The repository inventory.
     #[command(subcommand)]
     Repo(RepoCmd),
-    /// Reconcile runs.
+    /// Runs of every kind, by id: reconciles (rec_…), head refreshes (hrf_…) and syncs
+    /// (syn_…). Every command that starts a run prints its id on stderr first.
     #[command(subcommand)]
-    Reconcile(ReconcileCmd),
+    Run(RunCmd),
 }
 
 #[derive(Subcommand)]
@@ -167,28 +169,61 @@ enum RepoCmd {
 }
 
 #[derive(Subcommand)]
-enum ReconcileCmd {
-    /// Show a run.
+enum RunCmd {
+    /// Show a run: a reconcile (rec_…), a head refresh (hrf_…) or a sync (syn_…).
     Show {
         id: String,
+        /// Wait for the run to finish, as `run wait` does.
         #[arg(long)]
         wait: bool,
+        /// How long --wait waits.
+        #[arg(long, default_value = "30m", value_parser = parse_duration)]
+        timeout: Duration,
+    },
+    /// Wait for a run to finish, then show it. Exits 0 if it succeeded, 1 if it failed, and 3 if
+    /// it is still going when --timeout runs out; the run goes on either way. Waiting never
+    /// starts a run, so a command that timed out is picked up again here, by the id it printed.
+    Wait {
+        id: String,
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
     },
 }
 
+/// The kind of run an id names, read from its prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Reconcile,
+    HeadRefresh,
+    Sync,
+}
+
+impl RunKind {
+    fn of(id: &str) -> anyhow::Result<RunKind> {
+        if id::looks_like::<Rec>(id) {
+            Ok(RunKind::Reconcile)
+        } else if id::looks_like::<Hrf>(id) {
+            Ok(RunKind::HeadRefresh)
+        } else if id::looks_like::<Syn>(id) {
+            Ok(RunKind::Sync)
+        } else {
+            anyhow::bail!("{id:?} is not a run id: want rec_…, hrf_… or syn_…")
+        }
+    }
+}
+
 fn parse_duration(s: &str) -> Result<Duration, String> {
+    let bad = || format!("{s:?}: want a duration like 90s, 30m or 1h");
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = n
-        .parse()
-        .map_err(|_| format!("{s:?}: want a duration like 90s, 30m or 1h"))?;
-    Ok(Duration::from_secs(match unit {
-        "" | "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        _ => return Err(format!("{s:?}: want a duration like 90s, 30m or 1h")),
-    }))
+    let n: u64 = n.parse().map_err(|_| bad())?;
+    let secs = match unit {
+        "" | "s" => Some(n),
+        "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3600),
+        _ => return Err(bad()),
+    };
+    secs.map(Duration::from_secs)
+        .ok_or_else(|| format!("{s:?}: too long"))
 }
 
 #[tokio::main]
@@ -250,8 +285,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             timeout,
         }) => {
             let r = api.reconcile(&connection).await?;
+            let id = r.id.to_string();
+            started(&id);
             let r = if wait {
-                wait_for(&api, &r.id.to_string(), timeout).await?
+                wait_until(&id, timeout, |w| api.reconcile_status(&id, w), |r| r.status).await?
             } else {
                 r
             };
@@ -264,23 +301,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             timeout,
         }) => {
             let r = api.sync(&connection).await?;
+            let id = r.id.to_string();
+            started(&id);
             let r = if wait {
-                let id = r.id.to_string();
-                wait_until(timeout, |w| api.sync_status(&id, w), |r| r.status).await?
+                wait_until(&id, timeout, |w| api.sync_status(&id, w), |r| r.status).await?
             } else {
                 r
             };
             print(out, render::sync(&r), &r)?;
             return Ok(exit_for(r.status, wait));
         }
-        Command::Reconcile(ReconcileCmd::Show { id, wait, timeout }) => {
-            let r = if wait {
-                wait_for(&api, &id, timeout).await?
-            } else {
-                api.reconcile_status(&id, None).await?
-            };
-            print(out, render::reconcile(&r), &r)?;
-            return Ok(exit_for(r.status, wait));
+        Command::Run(RunCmd::Show { id, wait, timeout }) => {
+            return show_run(&api, out, &id, wait.then_some(timeout)).await;
+        }
+        Command::Run(RunCmd::Wait { id, timeout }) => {
+            return show_run(&api, out, &id, Some(timeout)).await;
         }
         Command::Repo(RepoCmd::RefreshHeads {
             connection,
@@ -302,21 +337,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     );
                     continue;
                 }
-                runs.push((
-                    c.name.clone(),
-                    api.refresh_heads(&c.id.to_string(), &select).await?,
-                ));
+                let r = api.refresh_heads(&c.id.to_string(), &select).await?;
+                started(&r.id.to_string());
+                runs.push((c.name.clone(), r));
             }
             let mut status = ReconcileOrRefresh::default();
             let mut out_table = String::new();
             let mut out_json = Vec::new();
             // One deadline for all of them: --timeout bounds the command, not each refresh.
-            let deadline = Instant::now() + timeout;
+            let deadline = Instant::now().checked_add(timeout);
             for (name, r) in runs {
                 let id = r.id.to_string();
                 let r = if wait {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    wait_until(left, |w| api.head_refresh_status(&id, w), |r| r.status).await?
+                    let left =
+                        deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
+                    wait_until(&id, left, |w| api.head_refresh_status(&id, w), |r| r.status).await?
                 } else {
                     r
                 };
@@ -373,18 +408,68 @@ fn exit_for(status: RunStatus, waited: bool) -> ExitCode {
     }
 }
 
-/// Polls with long waits until the run ends or `timeout` passes.
-async fn wait_for(
+/// Says on stderr, before any wait, which run a command started: the id to pick it up again
+/// with `run wait` if the command is cut short.
+fn started(id: &str) {
+    eprintln!("repoplane: started {id}");
+}
+
+/// Shows the run `id` names, whatever its kind; with `wait`, once it ends or the wait is up.
+async fn show_run(
     api: &Client,
+    out: Output,
     id: &str,
-    timeout: Duration,
-) -> anyhow::Result<repoplane_proto::api::Reconcile> {
-    wait_until(timeout, |w| api.reconcile_status(id, w), |r| r.status).await
+    wait: Option<Duration>,
+) -> anyhow::Result<ExitCode> {
+    let status = match RunKind::of(id)? {
+        RunKind::Reconcile => {
+            let r = fetch(id, wait, |w| api.reconcile_status(id, w), |r| r.status).await?;
+            print(out, render::reconcile(&r), &r)?;
+            r.status
+        }
+        RunKind::HeadRefresh => {
+            let r = fetch(id, wait, |w| api.head_refresh_status(id, w), |r| r.status).await?;
+            // The table names the connection; the run knows only its id.
+            let name = match out {
+                Output::Table => api
+                    .connection(&r.connection_id.to_string())
+                    .await
+                    .map_or_else(|_| r.connection_id.to_string(), |c| c.name),
+                Output::Json => String::new(),
+            };
+            print(out, render::head_refresh(&name, &r), &r)?;
+            r.status
+        }
+        RunKind::Sync => {
+            let r = fetch(id, wait, |w| api.sync_status(id, w), |r| r.status).await?;
+            print(out, render::sync(&r), &r)?;
+            r.status
+        }
+    };
+    Ok(exit_for(status, wait.is_some()))
+}
+
+/// The run's state now, or, given a timeout, once it ends or the timeout passes.
+async fn fetch<T, F, Fut>(
+    id: &str,
+    wait: Option<Duration>,
+    ask: F,
+    status: impl Fn(&T) -> RunStatus,
+) -> anyhow::Result<T>
+where
+    F: Fn(Option<Duration>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match wait {
+        Some(timeout) => wait_until(id, timeout, ask, status).await,
+        None => ask(None).await,
+    }
 }
 
 /// Asks with a long wait, again and again, until the run's status is terminal or `timeout`
-/// has passed.
+/// has passed. A timeout too long to add to now never runs out.
 async fn wait_until<T, F, Fut>(
+    id: &str,
     timeout: Duration,
     ask: F,
     status: impl Fn(&T) -> RunStatus,
@@ -393,18 +478,25 @@ where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        });
         let r = ask(Some(
             left.min(Duration::from_secs(30))
                 .max(Duration::from_secs(1)),
         ))
         .await?;
         let st = status(&r);
-        if st.is_terminal() || Instant::now() >= deadline {
+        let expired = deadline.is_some_and(|d| Instant::now() >= d);
+        if st.is_terminal() || expired {
             if !st.is_terminal() {
-                eprintln!("repoplane: still {} when --timeout ran out", st.as_str());
+                eprintln!(
+                    "repoplane: {id} still {} when --timeout ran out; it goes on: \
+                     `repoplane run wait {id}` picks it up",
+                    st.as_str()
+                );
             }
             return Ok(r);
         }
@@ -445,6 +537,65 @@ mod tests {
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
         assert_eq!(parse_duration("2").unwrap(), Duration::from_secs(2));
         assert!(parse_duration("soon").is_err());
+        assert!(parse_duration("99999999999999999h").is_err());
+        assert_eq!(
+            parse_duration("18446744073709551615s").unwrap(),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn run_kinds_come_from_the_prefix() {
+        use repoplane_proto::id::{HeadRefreshId, ReconcileId, SyncId};
+        let rec = ReconcileId::new().to_string();
+        let hrf = HeadRefreshId::new().to_string();
+        let syn = SyncId::new().to_string();
+        assert_eq!(RunKind::of(&rec).unwrap(), RunKind::Reconcile);
+        assert_eq!(RunKind::of(&hrf).unwrap(), RunKind::HeadRefresh);
+        assert_eq!(RunKind::of(&syn).unwrap(), RunKind::Sync);
+        assert!(RunKind::of("con_06G9N084KXVH9BQD3DW01R4TA4").is_err());
+        assert!(RunKind::of("rec_").is_err());
+        assert!(RunKind::of("lab").is_err());
+    }
+
+    /// A timeout too long to add to now is no deadline, not a panic.
+    #[tokio::test]
+    async fn a_huge_timeout_does_not_overflow() {
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let r = wait_until(
+            "rec_x",
+            Duration::MAX,
+            |w| {
+                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    assert_eq!(w, Some(Duration::from_secs(30)));
+                    Ok(if n < 2 {
+                        RunStatus::Running
+                    } else {
+                        RunStatus::Succeeded
+                    })
+                }
+            },
+            |s| *s,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, RunStatus::Succeeded);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn run_show_and_wait_parse() {
+        let id = "syn_06G9N0B1C2D3E4F5G6H7J8K9MN";
+        let cli =
+            Cli::try_parse_from(["repoplane", "run", "wait", id, "--timeout", "30m"]).unwrap();
+        assert!(matches!(cli.command, Command::Run(RunCmd::Wait { .. })));
+        let cli = Cli::try_parse_from(["repoplane", "run", "show", id, "--wait"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run(RunCmd::Show { wait: true, .. })
+        ));
+        assert!(Cli::try_parse_from(["repoplane", "reconcile", "show", id]).is_err());
     }
 
     #[test]

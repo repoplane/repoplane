@@ -73,6 +73,12 @@ AND. A forge that cannot answer, such as Azure DevOps for a topic, leaves a repo
 selected nor ruled out, and `repo list` says how many it left out and why
 ([ADR 0015](docs/adr/0015-selectors-choose-repositories-from-the-inventory.md)).
 
+**Runs** outlive the command that starts them. Each command prints the id of the run it
+started on stderr before it waits, so a `--wait` cut short by `--timeout` (exit 3; the run goes
+on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
+`repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
+(`syn_…`). A wait exits 0 when the run succeeded and 1 when it failed.
+
 ## How it is built
 
 Three open-source binaries, orchestrated by [Temporal](https://temporal.io). Whoever runs them can
