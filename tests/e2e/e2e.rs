@@ -89,6 +89,11 @@ async fn inventory() {
             Box::pin(sync(&s)),
         ),
         (
+            "a sync that outlives --timeout is picked up by its id",
+            false,
+            Box::pin(recovered_by_id(&s)),
+        ),
+        (
             "a run whose workflow is terminated is recorded as failed",
             false,
             Box::pin(terminated(&s)),
@@ -762,6 +767,84 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `--wait` that runs out exits 3 and leaves the sync going; the id it printed on stderr
+/// is enough to wait for that same sync, and to show its reconcile and head refresh, without
+/// starting anything. The forge's listings are held so the sync cannot end inside the timeout.
+async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
+    if s.side.sandbox != "local" {
+        eprintln!("skipped: only on the local sandbox");
+        return Ok(());
+    }
+    use repoplane_proto::api::{HeadRefresh, Reconcile, Sync};
+    let proxy = ForgeProxy::start(&s.side).await?;
+    let conn = "e2e-local-recovered";
+    s.stack
+        .cli(&[
+            "connection",
+            "add",
+            "forgejo",
+            "--name",
+            conn,
+            "--org",
+            &s.side.org,
+            "--base-url",
+            &proxy.base_url,
+        ])
+        .await?;
+    proxy.hold_listings(true);
+    let first = s
+        .stack
+        .cli_exit::<Sync>(&["connection", "sync", conn, "--wait", "--timeout", "2s"])
+        .await;
+    // Whatever happened, the forge answers again.
+    proxy.hold_listings(false);
+    let (code, cut, stderr) = first?;
+    let id = cut.id.to_string();
+    anyhow::ensure!(
+        code == Some(3) && !cut.status.is_terminal(),
+        "a sync cut short by --timeout: exit {code:?}, status {:?}; want 3 and still going",
+        cut.status
+    );
+    anyhow::ensure!(
+        stderr.contains(&format!("started {id}")) && stderr.contains(&format!("run wait {id}")),
+        "stderr does not name the sync and how to wait for it: {stderr}"
+    );
+    let (code, done, _) = s
+        .stack
+        .cli_exit::<Sync>(&["run", "wait", &id, "--timeout", "10m"])
+        .await?;
+    anyhow::ensure!(
+        code == Some(0) && done.status.as_str() == "succeeded",
+        "run wait: exit {code:?}, status {:?}, error {:?}",
+        done.status,
+        done.error
+    );
+    anyhow::ensure!(
+        done.id == cut.id && done.reconcile.id == cut.reconcile.id,
+        "run wait followed another run: sync {} reconcile {}, want {} {}",
+        done.id,
+        done.reconcile.id,
+        cut.id,
+        cut.reconcile.id
+    );
+    let h = done
+        .head_refresh
+        .ok_or_else(|| anyhow::anyhow!("the sync has no head refresh"))?;
+    let rec: Reconcile = s
+        .stack
+        .cli_json(&["run", "show", &done.reconcile.id.to_string()])
+        .await?;
+    let hrf: HeadRefresh = s
+        .stack
+        .cli_json(&["run", "show", &h.id.to_string()])
+        .await?;
+    anyhow::ensure!(
+        rec == done.reconcile && hrf.id == h.id && hrf.status.as_str() == "succeeded",
+        "run show of the children: reconcile {rec:?}, refresh {hrf:?}"
+    );
+    Ok(())
+}
+
 /// A run whose workflow is ended from outside (here, terminated in Temporal) never records
 /// itself; the API sees the workflow closed and records the run as failed, saying why. With no
 /// worker, the run cannot finish before it is terminated.
@@ -782,7 +865,7 @@ async fn terminated(s: &Suite) -> anyhow::Result<()> {
             .await?;
         let done: repoplane_proto::api::Reconcile = s
             .stack
-            .cli_json_failing(&["reconcile", "show", &id, "--wait", "--timeout", "1m"])
+            .cli_json_failing(&["run", "wait", &id, "--timeout", "1m"])
             .await?;
         anyhow::ensure!(
             done.status.as_str() == "failed"
@@ -837,7 +920,7 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
     let dead = async {
         anyhow::ensure!(proxy.held() > 0, "no forge call was in flight to kill");
         let waiting: repoplane_proto::api::Reconcile =
-            s.stack.cli_json(&["reconcile", "show", &id]).await?;
+            s.stack.cli_json(&["run", "show", &id]).await?;
         anyhow::ensure!(
             !waiting.status.is_terminal(),
             "with its worker dead the run ended anyway: {:?}",
@@ -852,7 +935,7 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
     dead?;
     let done: repoplane_proto::api::Reconcile = s
         .stack
-        .cli_json(&["reconcile", "show", &id, "--wait", "--timeout", "5m"])
+        .cli_json(&["run", "wait", &id, "--timeout", "5m"])
         .await?;
     let took = killed.elapsed();
     anyhow::ensure!(
@@ -900,8 +983,7 @@ async fn rate_limited(s: &Suite) -> anyhow::Result<()> {
         s.stack.cli_json(&["connection", "reconcile", conn]).await?;
     let id = started.id.to_string();
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-    let waiting: repoplane_proto::api::Reconcile =
-        s.stack.cli_json(&["reconcile", "show", &id]).await?;
+    let waiting: repoplane_proto::api::Reconcile = s.stack.cli_json(&["run", "show", &id]).await?;
     let outcome = (|| {
         anyhow::ensure!(
             !waiting.status.is_terminal(),
