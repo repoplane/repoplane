@@ -23,6 +23,8 @@ pub struct RepoQuery {
     pub select: Selector,
     pub include_inaccessible: bool,
     pub cursor: Option<String>,
+    /// Repositories per page; the API's default when `None`.
+    pub limit: Option<u32>,
 }
 
 impl RepoQuery {
@@ -44,6 +46,9 @@ impl RepoQuery {
         }
         if let Some(c) = &self.cursor {
             p.push(("cursor", c.clone()));
+        }
+        if let Some(l) = self.limit {
+            p.push(("limit", l.to_string()));
         }
         p
     }

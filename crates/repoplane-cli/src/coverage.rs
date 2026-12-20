@@ -1,0 +1,694 @@
+//! What a command covered, per connection: the `summary` and `warnings` next to its `items`.
+//! A count the CLI does not know is `null`, never 0: a refresh still running has read an
+//! unknown number of HEADs, not none. A run that succeeded is not coverage by itself: a
+//! refresh is complete only when it observed every target it froze.
+//!
+//! | Situation                                    | Status               |
+//! |----------------------------------------------|----------------------|
+//! | No connection at all                         | nothing to cover: not complete |
+//! | A connection never reconciled                | `unknown`            |
+//! | A reconciled inventory, empty                | `complete`           |
+//! | A selector that matches nothing              | `complete`           |
+//! | Repositories the selector cannot decide      | `partial`            |
+//! | A forge without the selector's capability    | `skipped`            |
+
+use std::collections::{BTreeMap, HashMap};
+
+use repoplane_proto::ForgeKind;
+use repoplane_proto::api::{Connection, HeadRefresh, Repository, RunStatus, Unselected};
+use repoplane_proto::id::{ConnectionId, HeadRefreshId};
+use serde::Serialize;
+
+/// What `-o json` prints for `repo list` and `repo refresh-heads`.
+#[derive(Debug, Serialize)]
+pub struct Report<T, C> {
+    pub items: Vec<T>,
+    pub summary: Summary<C>,
+    /// The same lines the command prints on stderr.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Summary<C> {
+    /// There is at least one connection, and every connection's status is `complete`.
+    pub complete: bool,
+    pub connections: Vec<C>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Everything the selector chose, and nothing it could not decide; for a refresh, every
+    /// target's HEAD observed.
+    Complete,
+    /// Some repositories the selector could not decide, or targets whose HEAD the refresh did
+    /// not observe: unread, or read but not recorded.
+    Partial,
+    /// Not asked: the forge cannot answer the selector.
+    Skipped,
+    /// The refresh could not be started, or failed.
+    Failed,
+    /// The refresh has not finished: what it read is not known yet.
+    Pending,
+    /// The refresh started, but its status could not be read: it may be going or done.
+    Unavailable,
+    /// The connection was never reconciled: its inventory is not known, so neither is what a
+    /// selector chooses from it.
+    Unknown,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListCoverage {
+    pub connection: String,
+    pub forge: ForgeKind,
+    pub status: Status,
+    pub listed: Option<i64>,
+    /// Repositories the selector could not decide (a topic on a forge without topics).
+    pub unselected: Option<i64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RefreshCoverage {
+    pub connection: String,
+    pub forge: ForgeKind,
+    pub status: Status,
+    pub run: Option<HeadRefreshId>,
+    pub targeted: Option<i64>,
+    pub observed: Option<i64>,
+    pub unread: Option<i64>,
+    /// Targets neither observed nor unread: read but not recorded by this refresh, because the
+    /// default branch changed, the repository went inaccessible, or a later read was recorded
+    /// first.
+    pub unobserved: Option<i64>,
+    /// Repositories the selector could not decide, when it was asked.
+    pub unselected: Option<i64>,
+    pub reason: Option<String>,
+}
+
+pub trait HasStatus {
+    fn status(&self) -> Status;
+}
+
+impl HasStatus for ListCoverage {
+    fn status(&self) -> Status {
+        self.status
+    }
+}
+
+impl HasStatus for RefreshCoverage {
+    fn status(&self) -> Status {
+        self.status
+    }
+}
+
+/// How a command ends, most serious first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Ok,
+    /// 1: a run failed or could not be started, or its status could not be read.
+    Failed,
+    /// 3: a run still going when the wait ran out.
+    Unfinished,
+    /// 1: under --require-complete, coverage short of complete.
+    Incomplete,
+}
+
+impl Exit {
+    pub fn code(self) -> u8 {
+        match self {
+            Exit::Ok => 0,
+            Exit::Failed | Exit::Incomplete => 1,
+            Exit::Unfinished => 3,
+        }
+    }
+}
+
+impl<T, C: HasStatus> Report<T, C> {
+    fn new(items: Vec<T>, connections: Vec<C>, mut warnings: Vec<String>) -> Self {
+        if connections.is_empty() {
+            warnings.push("no connection: nothing was covered".into());
+        }
+        Report {
+            items,
+            summary: Summary {
+                complete: !connections.is_empty()
+                    && connections.iter().all(|c| c.status() == Status::Complete),
+                connections,
+            },
+            warnings,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.summary.complete
+    }
+
+    /// Failures first, then a wait that ran out, then --require-complete.
+    pub fn exit(&self, waited: bool, require_complete: bool) -> Exit {
+        let has = |s: Status| self.summary.connections.iter().any(|c| c.status() == s);
+        if has(Status::Failed) || has(Status::Unavailable) {
+            Exit::Failed
+        } else if waited && has(Status::Pending) {
+            Exit::Unfinished
+        } else if require_complete && !self.complete() {
+            Exit::Incomplete
+        } else {
+            Exit::Ok
+        }
+    }
+}
+
+/// The `unselected` of every page, each connection once (a connection has one reason): the
+/// API reports them on the first page, and a page that repeats one does not count it twice.
+pub fn dedupe(pages: impl IntoIterator<Item = Unselected>) -> BTreeMap<String, Unselected> {
+    let mut out: BTreeMap<String, Unselected> = BTreeMap::new();
+    for u in pages {
+        out.entry(u.connection.clone()).or_insert(u);
+    }
+    out
+}
+
+fn not_listed(u: &Unselected) -> String {
+    format!(
+        "not listed: {} repositories of {}: {}",
+        u.count, u.connection, u.reason
+    )
+}
+
+fn never_reconciled(c: &Connection) -> String {
+    format!(
+        "{} was never reconciled: its inventory is not known",
+        c.name
+    )
+}
+
+/// `repo list`: `connections` are those the listing covered (one with --connection, else all).
+pub fn list(
+    connections: &[Connection],
+    items: Vec<Repository>,
+    unselected: BTreeMap<String, Unselected>,
+) -> Report<Repository, ListCoverage> {
+    let mut listed: HashMap<ConnectionId, i64> = HashMap::new();
+    for r in &items {
+        *listed.entry(r.connection_id).or_default() += 1;
+    }
+    let mut warnings: Vec<String> = unselected.values().map(not_listed).collect();
+    let rows = connections
+        .iter()
+        .map(|c| {
+            if c.last_reconciled_at.is_none() {
+                warnings.push(never_reconciled(c));
+                return ListCoverage {
+                    connection: c.name.clone(),
+                    forge: c.forge,
+                    status: Status::Unknown,
+                    listed: None,
+                    unselected: None,
+                    reason: Some("never reconciled".into()),
+                };
+            }
+            let u = unselected.get(&c.name).filter(|u| u.count > 0);
+            ListCoverage {
+                connection: c.name.clone(),
+                forge: c.forge,
+                status: if u.is_some() {
+                    Status::Partial
+                } else {
+                    Status::Complete
+                },
+                listed: Some(listed.get(&c.id).copied().unwrap_or(0)),
+                unselected: Some(u.map_or(0, |u| u.count)),
+                reason: u.map(|u| u.reason.clone()),
+            }
+        })
+        .collect();
+    Report::new(items, rows, warnings)
+}
+
+/// How asking one connection for a head refresh went.
+pub enum Asked {
+    /// Not asked: the forge cannot answer the selector.
+    Skipped(String),
+    /// The API refused or could not be reached.
+    Refused(String),
+    /// A refresh, as last seen; `waited` when the command waited for it.
+    Run(Box<HeadRefresh>, bool),
+    /// A refresh whose status could not be read while waiting: as it was last seen, the error,
+    /// and the command that picks it up again.
+    Unavailable(Box<HeadRefresh>, String, String),
+}
+
+/// `repo refresh-heads`. `unselected` is what the selector could not decide per connection, or
+/// `None` when it was not asked (a selector without topics decides every repository).
+pub fn refresh(
+    asked: Vec<(Connection, Asked)>,
+    unselected: Option<&BTreeMap<String, Unselected>>,
+) -> Report<HeadRefresh, RefreshCoverage> {
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut warnings = Vec::new();
+    for (c, a) in asked {
+        // Without topics in the selector, nothing is undecided: a known 0.
+        let u = match unselected {
+            Some(m) => m.get(&c.name).map(|u| u.count).or(Some(0)),
+            None => Some(0),
+        };
+        let mut row = RefreshCoverage {
+            connection: c.name.clone(),
+            forge: c.forge,
+            status: Status::Complete,
+            run: None,
+            targeted: None,
+            observed: None,
+            unread: None,
+            unobserved: None,
+            unselected: u,
+            reason: None,
+        };
+        match a {
+            Asked::Skipped(reason) => {
+                warnings.push(format!("skipped {}: {reason}", c.name));
+                row.status = Status::Skipped;
+                row.reason = Some(reason);
+            }
+            Asked::Refused(e) => {
+                warnings.push(format!("no refresh for {}: {e}", c.name));
+                row.status = Status::Failed;
+                row.reason = Some(e);
+                // Nothing was selected: what it would have left undecided does not apply.
+                row.unselected = None;
+            }
+            Asked::Unavailable(r, e, resume) => {
+                warnings.push(format!(
+                    "{}: could not read the status of {}: {e}; `{resume}` picks it up",
+                    c.name, r.id
+                ));
+                row.status = Status::Unavailable;
+                row.run = Some(r.id);
+                // Frozen when the refresh was created: known whatever it has done since.
+                row.targeted = Some(r.targeted);
+                row.reason = Some(e);
+            }
+            Asked::Run(r, waited) => {
+                row.run = Some(r.id);
+                row.targeted = Some(r.targeted);
+                match r.status {
+                    RunStatus::Succeeded => {
+                        let unobserved = (r.targeted - r.observed - r.unread).max(0);
+                        row.observed = Some(r.observed);
+                        row.unread = Some(r.unread);
+                        row.unobserved = Some(unobserved);
+                        if r.unread > 0 {
+                            warnings.push(format!(
+                                "{}: {} of {} HEADs unread",
+                                c.name, r.unread, r.targeted
+                            ));
+                        }
+                        if unobserved > 0 {
+                            warnings.push(format!(
+                                "{}: {unobserved} of {} HEADs not observed by {}: read but not \
+                                 recorded (a default branch changed, a repository went \
+                                 inaccessible, or a later read was recorded first)",
+                                c.name, r.targeted, r.id
+                            ));
+                        }
+                        if r.observed < r.targeted || u.is_some_and(|n| n > 0) {
+                            row.status = Status::Partial;
+                        }
+                        if c.last_reconciled_at.is_none() {
+                            warnings.push(never_reconciled(&c));
+                            row.status = Status::Unknown;
+                            row.reason = Some("never reconciled".into());
+                        }
+                    }
+                    RunStatus::Failed => {
+                        let e = r.error.clone().unwrap_or_else(|| "failed".into());
+                        warnings.push(format!("{} failed: {e}", r.id));
+                        row.status = Status::Failed;
+                        row.reason = Some(e);
+                    }
+                    RunStatus::Queued | RunStatus::Running => {
+                        if waited {
+                            warnings.push(format!("{} not finished", r.id));
+                        }
+                        row.status = Status::Pending;
+                        row.reason = Some(format!("{} {}", r.id, r.status.as_str()));
+                    }
+                }
+                if let Some(n) = u.filter(|n| *n > 0)
+                    && let Some(uu) = unselected.and_then(|m| m.get(&c.name))
+                {
+                    warnings.push(format!(
+                        "not refreshed: {n} repositories of {}: {}",
+                        c.name, uu.reason
+                    ));
+                    if row.reason.is_none() {
+                        row.reason = Some(uu.reason.clone());
+                    }
+                }
+                items.push(*r);
+            }
+        }
+        rows.push(row);
+    }
+    Report::new(items, rows, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use repoplane_proto::api::{AuthMode, RepositoryStatus};
+    use repoplane_proto::id::RepositoryId;
+
+    fn conn(name: &str, forge: ForgeKind) -> Connection {
+        Connection {
+            id: ConnectionId::new(),
+            name: name.into(),
+            forge,
+            org: "acme".into(),
+            base_url: String::new(),
+            auth: AuthMode::Token,
+            queue: "q".into(),
+            created_at: Utc::now(),
+            repositories: 0,
+            last_reconciled_at: Some(Utc::now()),
+            check: None,
+        }
+    }
+
+    fn repo(c: &Connection, name: &str) -> Repository {
+        Repository {
+            id: RepositoryId::new(),
+            connection_id: c.id,
+            external_id: name.into(),
+            full_name: format!("acme/{name}"),
+            name: name.into(),
+            default_branch: Some("main".into()),
+            archived: false,
+            topics: Some(vec!["node".into()]),
+            head: None,
+            head_observed_at: None,
+            empty: false,
+            web_url: None,
+            status: RepositoryStatus::Active,
+            first_seen_at: Utc::now(),
+            last_seen_at: Utc::now(),
+        }
+    }
+
+    fn unselected(c: &str, count: i64) -> Unselected {
+        Unselected {
+            connection: c.into(),
+            count,
+            reason: "azuredevops has no repository topics".into(),
+        }
+    }
+
+    fn run(c: &Connection, status: RunStatus, targeted: i64, unread: i64) -> HeadRefresh {
+        HeadRefresh {
+            id: HeadRefreshId::new(),
+            connection_id: c.id,
+            status,
+            targeted,
+            observed: targeted - unread,
+            changed: 0,
+            unread,
+            unread_repositories: Vec::new(),
+            error: (status == RunStatus::Failed).then(|| "the token was refused".into()),
+            requested_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    /// A mixed GitHub and Azure DevOps listing by topic: GitHub's repositories listed, Azure
+    /// DevOps's counted once though two pages repeat it, and the listing is not complete.
+    #[test]
+    fn a_mixed_listing_reports_each_exclusion_once() {
+        let gh = conn("gh", ForgeKind::Github);
+        let ado = conn("ado", ForgeKind::Azuredevops);
+        let u = dedupe([unselected("ado", 1043), unselected("ado", 1043)]);
+        let r = list(
+            &[ado.clone(), gh.clone()],
+            vec![repo(&gh, "a"), repo(&gh, "b")],
+            u,
+        );
+        assert!(!r.complete());
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        let ado_row = &r.summary.connections[0];
+        assert_eq!(ado_row.status, Status::Partial);
+        assert_eq!((ado_row.listed, ado_row.unselected), (Some(0), Some(1043)));
+        let gh_row = &r.summary.connections[1];
+        assert_eq!(gh_row.status, Status::Complete);
+        assert_eq!((gh_row.listed, gh_row.unselected), (Some(2), Some(0)));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 2);
+        assert_eq!(json["summary"]["complete"], false);
+    }
+
+    #[test]
+    fn a_listing_with_nothing_undecided_is_complete() {
+        let gh = conn("gh", ForgeKind::Github);
+        let r = list(
+            std::slice::from_ref(&gh),
+            vec![repo(&gh, "a")],
+            BTreeMap::new(),
+        );
+        assert!(r.complete() && r.warnings.is_empty());
+    }
+
+    /// What a refresh does not know is null: a run not waited for has read nothing anyone
+    /// knows of, and a connection never asked has no target count.
+    #[test]
+    fn a_refresh_reports_unknowns_as_null() {
+        let gh = conn("gh", ForgeKind::Github);
+        let ado = conn("ado", ForgeKind::Azuredevops);
+        let lab = conn("lab", ForgeKind::Forgejo);
+        let down = conn("down", ForgeKind::Gitlab);
+        let r = refresh(
+            vec![
+                (
+                    gh.clone(),
+                    Asked::Run(Box::new(run(&gh, RunStatus::Queued, 12, 0)), false),
+                ),
+                (
+                    ado.clone(),
+                    Asked::Skipped("azuredevops has no repository topics".into()),
+                ),
+                (
+                    lab.clone(),
+                    Asked::Run(Box::new(run(&lab, RunStatus::Succeeded, 5, 2)), true),
+                ),
+                (down.clone(), Asked::Refused("the API answered 502".into())),
+            ],
+            Some(&dedupe([unselected("ado", 7)])),
+        );
+        assert!(!r.complete());
+        assert_eq!(r.items.len(), 2, "runs only");
+        let json = serde_json::to_value(&r).unwrap();
+        let rows = json["summary"]["connections"].as_array().unwrap();
+        let row = |name: &str| rows.iter().find(|r| r["connection"] == name).unwrap();
+        let gh = row("gh");
+        assert_eq!(gh["status"], "pending");
+        assert_eq!(gh["targeted"], 12);
+        assert!(gh["observed"].is_null() && gh["unread"].is_null());
+        let ado = row("ado");
+        assert_eq!(ado["status"], "skipped");
+        assert!(ado["targeted"].is_null());
+        assert_eq!(ado["unselected"], 7);
+        let lab = row("lab");
+        assert_eq!(lab["status"], "partial");
+        assert_eq!(
+            (lab["observed"].as_i64(), lab["unread"].as_i64()),
+            (Some(3), Some(2))
+        );
+        let down = row("down");
+        assert_eq!(down["status"], "failed");
+        assert!(down["unselected"].is_null() && down["targeted"].is_null());
+        assert!(
+            json["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("2 of 5 HEADs unread"))
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_read_everything_is_complete() {
+        let gh = conn("gh", ForgeKind::Github);
+        let r = refresh(
+            vec![(
+                gh.clone(),
+                Asked::Run(Box::new(run(&gh, RunStatus::Succeeded, 4, 0)), true),
+            )],
+            None,
+        );
+        assert!(r.complete() && r.warnings.is_empty());
+        assert_eq!(r.summary.connections[0].unselected, Some(0));
+    }
+
+    /// A topic-capable forge that did not report some repositories' topics leaves them
+    /// undecided: the refresh succeeded but did not cover them.
+    #[test]
+    fn undecided_repositories_make_a_refresh_partial() {
+        let gh = conn("gh", ForgeKind::Github);
+        let r = refresh(
+            vec![(
+                gh.clone(),
+                Asked::Run(Box::new(run(&gh, RunStatus::Succeeded, 4, 0)), true),
+            )],
+            Some(&dedupe([unselected("gh", 3)])),
+        );
+        assert!(!r.complete());
+        assert_eq!(r.summary.connections[0].status, Status::Partial);
+        assert_eq!(r.summary.connections[0].unselected, Some(3));
+    }
+
+    fn succeeded(c: &Connection, targeted: i64, observed: i64, unread: i64) -> Asked {
+        let mut r = run(c, RunStatus::Succeeded, targeted, unread);
+        r.observed = observed;
+        Asked::Run(Box::new(r), true)
+    }
+
+    /// A refresh that succeeded but did not observe every target (a default branch changed
+    /// under it, or another refresh recorded first) is not complete, though nothing is unread.
+    #[test]
+    fn a_success_that_missed_targets_is_partial() {
+        let gh = conn("gh", ForgeKind::Github);
+        let r = refresh(vec![(gh.clone(), succeeded(&gh, 100, 97, 0))], None);
+        let row = &r.summary.connections[0];
+        assert_eq!(row.status, Status::Partial);
+        assert_eq!(
+            (row.targeted, row.observed, row.unread, row.unobserved),
+            (Some(100), Some(97), Some(0), Some(3))
+        );
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("3 of 100 HEADs not observed"))
+        );
+        assert_eq!(r.exit(true, true), Exit::Incomplete);
+        assert_eq!(r.exit(true, true).code(), 1);
+        // The run succeeded: without --require-complete, that is a success.
+        assert_eq!(r.exit(true, false), Exit::Ok);
+
+        let all = refresh(vec![(gh.clone(), succeeded(&gh, 100, 100, 0))], None);
+        assert!(all.complete());
+        assert_eq!(all.summary.connections[0].unobserved, Some(0));
+        assert_eq!(all.exit(true, true), Exit::Ok);
+    }
+
+    /// A status that could not be read is not a failed run: the row says `unavailable`, keeps
+    /// the run's id and what is frozen about it, and the others are reported as they are.
+    #[test]
+    fn a_status_not_read_keeps_the_others() {
+        let gh = conn("gh", ForgeKind::Github);
+        let gl = conn("gl", ForgeKind::Gitlab);
+        let ado = conn("ado", ForgeKind::Azuredevops);
+        let lost = run(&gl, RunStatus::Queued, 8, 0);
+        let lost_id = lost.id;
+        let r = refresh(
+            vec![
+                (gh.clone(), succeeded(&gh, 4, 4, 0)),
+                (
+                    gl.clone(),
+                    Asked::Unavailable(
+                        Box::new(lost),
+                        "the API answered 502 Bad Gateway".into(),
+                        format!("repoplane run wait {lost_id}"),
+                    ),
+                ),
+                (ado.clone(), succeeded(&ado, 3, 3, 0)),
+            ],
+            None,
+        );
+        assert_eq!(r.summary.connections.len(), 3);
+        assert_eq!(r.items.len(), 2, "what was read");
+        let json = serde_json::to_value(&r).unwrap();
+        let rows = json["summary"]["connections"].as_array().unwrap();
+        assert_eq!(rows[0]["status"], "complete");
+        assert_eq!(rows[2]["status"], "complete");
+        let gl = &rows[1];
+        assert_eq!(gl["status"], "unavailable");
+        assert_eq!(gl["run"], lost_id.to_string());
+        assert_eq!(gl["targeted"], 8);
+        assert!(gl["observed"].is_null() && gl["unread"].is_null() && gl["unobserved"].is_null());
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("502") && w.contains(&format!("run wait {lost_id}")))
+        );
+        assert_eq!(r.exit(true, false), Exit::Failed);
+    }
+
+    /// Failures first, then a wait that ran out, then --require-complete.
+    #[test]
+    fn exits_in_order() {
+        let gh = conn("gh", ForgeKind::Github);
+        let pending = || Asked::Run(Box::new(run(&gh, RunStatus::Running, 2, 0)), true);
+        let failed = refresh(
+            vec![
+                (gh.clone(), pending()),
+                (gh.clone(), Asked::Refused("502".into())),
+            ],
+            None,
+        );
+        assert_eq!(failed.exit(true, true), Exit::Failed);
+        let waiting = refresh(
+            vec![
+                (gh.clone(), pending()),
+                (gh.clone(), succeeded(&gh, 2, 1, 1)),
+            ],
+            None,
+        );
+        assert_eq!(waiting.exit(true, true), Exit::Unfinished);
+        assert_eq!(waiting.exit(true, true).code(), 3);
+        // Not waited for: not a timeout, but not complete either.
+        let detached = refresh(
+            vec![(
+                gh.clone(),
+                Asked::Run(Box::new(run(&gh, RunStatus::Queued, 2, 0)), false),
+            )],
+            None,
+        );
+        assert_eq!(detached.exit(false, false), Exit::Ok);
+        assert_eq!(detached.exit(false, true), Exit::Incomplete);
+    }
+
+    /// No connection covers nothing, and a connection never reconciled has an unknown
+    /// inventory; an empty inventory that was reconciled, and a selector that matches nothing in
+    /// one, are complete.
+    #[test]
+    fn empty_and_unknown_inventories() {
+        let none = list(&[], Vec::new(), BTreeMap::new());
+        assert!(!none.complete());
+        assert_eq!(none.exit(false, true), Exit::Incomplete);
+        assert!(none.warnings.iter().any(|w| w.contains("no connection")));
+        let none = refresh(Vec::new(), None);
+        assert!(!none.complete());
+
+        let mut fresh = conn("fresh", ForgeKind::Github);
+        fresh.last_reconciled_at = None;
+        let r = list(std::slice::from_ref(&fresh), Vec::new(), BTreeMap::new());
+        let json = serde_json::to_value(&r).unwrap();
+        let row = &json["summary"]["connections"][0];
+        assert_eq!(row["status"], "unknown");
+        assert!(row["listed"].is_null() && row["unselected"].is_null());
+        assert!(!r.complete());
+        assert!(r.warnings.iter().any(|w| w.contains("never reconciled")));
+        // A refresh of it targets nothing and succeeds: still not known to be complete.
+        let r = refresh(vec![(fresh.clone(), succeeded(&fresh, 0, 0, 0))], None);
+        assert_eq!(r.summary.connections[0].status, Status::Unknown);
+        assert_eq!(r.exit(true, true), Exit::Incomplete);
+
+        let empty = conn("empty", ForgeKind::Github);
+        let r = list(std::slice::from_ref(&empty), Vec::new(), BTreeMap::new());
+        assert!(r.complete());
+        assert_eq!(r.summary.connections[0].listed, Some(0));
+        let r = refresh(vec![(empty.clone(), succeeded(&empty, 0, 0, 0))], None);
+        assert!(r.complete());
+    }
+}

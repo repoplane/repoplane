@@ -7,7 +7,7 @@ use std::pin::Pin;
 
 use forgelab::forge::Settings;
 use repoplane_e2e::{
-    ForgeProxy, ForgeSide, Stack, compare, expected, note, sandbox, workspace_root,
+    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, workspace_root,
 };
 use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{HeadRefresh, RepositoryStatus};
@@ -315,7 +315,7 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
     }
     let node = s
         .stack
-        .cli_json::<Vec<repoplane_proto::api::Repository>>(&[
+        .cli_json::<Report<repoplane_proto::api::Repository>>(&[
             "repo",
             "list",
             "--connection",
@@ -324,10 +324,12 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
             "node",
         ])
         .await?
+        .items
         .len() as i64;
+    // Every forge with topics reported them, and the token reads every HEAD: complete.
     let h = s
         .stack
-        .refresh_heads(&s.connection, &["--topic", "node"])
+        .refresh_heads(&s.connection, &["--topic", "node", "--require-complete"])
         .await?;
     anyhow::ensure!(
         node > 0 && h.targeted == node && h.observed == node && h.changed == 0,
@@ -408,7 +410,11 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
     let listed_all = async |select: &[&str]| -> anyhow::Result<BTreeSet<String>> {
         let mut args = vec!["repo", "list", "--connection", s.connection.as_str()];
         args.extend(select);
-        let repos: Vec<repoplane_proto::api::Repository> = s.stack.cli_json(&args).await?;
+        let repos = s
+            .stack
+            .cli_json::<Report<repoplane_proto::api::Repository>>(&args)
+            .await?
+            .items;
         Ok(repos.into_iter().map(|r| r.full_name).collect())
     };
     let listed = async |select: &[&str]| -> anyhow::Result<BTreeSet<String>> {
@@ -516,7 +522,30 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
             listed(&["--topic", a, "--name", &prefix]).await?,
             want(&|n, e| has(e, a) && n.starts_with(head)),
         )?;
-        // Nothing is left out as unknown where every forge has topics.
+        // Nothing is left out as unknown where every forge has topics: the listing is complete.
+        let r: Report<repoplane_proto::api::Repository> = s
+            .stack
+            .cli_json(&[
+                "repo",
+                "list",
+                "--connection",
+                &s.connection,
+                "--topic",
+                a,
+                "--require-complete",
+            ])
+            .await?;
+        let row = r.summary.of(&s.connection)?;
+        anyhow::ensure!(
+            r.summary.complete
+                && r.warnings.is_empty()
+                && row["status"] == "complete"
+                && row["unselected"] == 0
+                && row["listed"] == r.items.len(),
+            "a topic on a forge with topics: {:?} {:?}",
+            r.summary,
+            r.warnings
+        );
         let v = s
             .stack
             .api_get(&format!("/v1/repositories?topic={a}"))
@@ -555,6 +584,49 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
             .api_get("/v1/repositories?topic=node&name=zzz-no-such-*")
             .await?;
         anyhow::ensure!(v.get("unselected").is_none(), "ruled out by name: {v}");
+
+        // The CLI says the same, once though the inventory spans pages, and the JSON keeps
+        // what it could list; --require-complete fails on it.
+        type Repos = Report<repoplane_proto::api::Repository>;
+        for strict in [false, true] {
+            let mut args = vec!["repo", "list", "--topic", "node"];
+            if strict {
+                args.push("--require-complete");
+            }
+            let (code, r, _) = s.stack.cli_exit::<Repos>(&args).await?;
+            let row = r.summary.of(&s.connection)?;
+            anyhow::ensure!(
+                code == Some(if strict { 1 } else { 0 })
+                    && !r.summary.complete
+                    && row["status"] == "partial"
+                    && row["unselected"] == active
+                    && r.warnings.len() == 1
+                    && r.warnings[0].contains(s.connection.as_str()),
+                "repo list --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
+                r.summary,
+                r.warnings
+            );
+        }
+        // A refresh across connections skips the forge without topics, says so, and is not
+        // complete; nothing is started for it.
+        for strict in [false, true] {
+            let mut args = vec!["repo", "refresh-heads", "--topic", "node", "--wait"];
+            if strict {
+                args.push("--require-complete");
+            }
+            let (code, r, _) = s.stack.cli_exit::<Report<HeadRefresh>>(&args).await?;
+            let row = r.summary.of(&s.connection)?;
+            anyhow::ensure!(
+                code == Some(if strict { 1 } else { 0 })
+                    && r.items.is_empty()
+                    && row["status"] == "skipped"
+                    && row["targeted"].is_null()
+                    && row["unselected"] == active,
+                "refresh-heads --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
+                r.summary,
+                r.warnings
+            );
+        }
     }
     Ok(())
 }
@@ -1188,7 +1260,11 @@ async fn unreadable(s: &Suite) -> anyhow::Result<()> {
 
     proxy.refuse_git(Some("billing-api"));
     let one = async {
-        let mut runs: Vec<HeadRefresh> = s.stack.cli_json(&refresh).await?;
+        let mut runs = s
+            .stack
+            .cli_json::<Report<HeadRefresh>>(&refresh)
+            .await?
+            .items;
         let r = runs.pop().ok_or_else(|| anyhow::anyhow!("no refresh"))?;
         anyhow::ensure!(
             r.status.as_str() == "succeeded" && r.unread == 1 && r.observed == r.targeted - 1,
@@ -1212,7 +1288,11 @@ async fn unreadable(s: &Suite) -> anyhow::Result<()> {
 
     proxy.refuse_git(Some("*"));
     let all = async {
-        let mut runs: Vec<HeadRefresh> = s.stack.cli_json_failing(&refresh).await?;
+        let mut runs = s
+            .stack
+            .cli_json_failing::<Report<HeadRefresh>>(&refresh)
+            .await?
+            .items;
         let r = runs.pop().ok_or_else(|| anyhow::anyhow!("no refresh"))?;
         anyhow::ensure!(
             r.status.as_str() == "failed"
@@ -1398,10 +1478,14 @@ async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
     anyhow::ensure!(r.recorded == 1, "recorded {}, want 1", r.recorded);
     let c = find(s.stack.repos(&s.connection, false).await?)?;
     anyhow::ensure!(
-        c.default_branch.as_deref() == Some("e2e-default") && c.head.is_none(),
-        "after the reconcile: branch {:?}, head {:?}; want e2e-default and no HEAD",
+        c.default_branch.as_deref() == Some("e2e-default")
+            && c.head.is_none()
+            && c.head_observed_at.is_none(),
+        "after the reconcile: branch {:?}, head {:?} observed {:?}; want e2e-default and no \
+         HEAD, nor when one was observed",
         c.default_branch,
-        c.head
+        c.head,
+        c.head_observed_at
     );
     s.stack.refresh_heads(&s.connection, &[]).await?;
     let c = find(s.stack.repos(&s.connection, false).await?)?;

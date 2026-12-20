@@ -198,6 +198,10 @@ async fn a_head_read_from_a_branch_no_longer_default_is_dropped(store: &Store) {
         0
     );
     assert_eq!(heads_of(store, &c).await, [("a".to_string(), None)]);
+    // Dropped, and counted as neither observed nor unread: the run shows a target it did not
+    // observe, so it cannot pass for complete coverage (the CLI reads it as `unobserved`).
+    let run = store.head_refresh(r).await.unwrap();
+    assert_eq!((run.targeted, run.observed, run.unread), (1, 0, 0));
 
     // Read from the branch that is the default now, it is recorded.
     assert_eq!(
