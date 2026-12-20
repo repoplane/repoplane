@@ -79,6 +79,18 @@ on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
 `repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
 (`syn_…`). A wait exits 0 when the run succeeded and 1 when it failed.
 
+**Coverage** is reported, never assumed. With `-o json`, `repo list` and `repo refresh-heads`
+print `{"items": [...], "summary": {...}, "warnings": [...]}`: the summary has a row per
+connection, `complete`, `partial` (repositories a topic could not decide, or HEADs the token
+could not read), `skipped` (a forge without topics, in a refresh across connections), `failed`
+or `pending` (a refresh not finished), with its counts. A count nobody knows yet is `null`, not
+0. The warnings are the lines the command also prints on stderr. In CI, `--require-complete`
+exits 1 unless every row is `complete`:
+
+```console
+$ repoplane repo refresh-heads --topic node --wait --require-complete -o json
+```
+
 ## How it is built
 
 Three open-source binaries, orchestrated by [Temporal](https://temporal.io). Whoever runs them can

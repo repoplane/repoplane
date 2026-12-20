@@ -3,6 +3,7 @@
 
 mod client;
 mod context;
+mod coverage;
 mod render;
 
 use std::io::Write as _;
@@ -15,6 +16,7 @@ use repoplane_proto::api::{AuthMode, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
+use crate::coverage::Asked;
 
 #[derive(Parser)]
 #[command(
@@ -152,6 +154,10 @@ enum RepoCmd {
         /// Include repositories absent from the latest complete listing.
         #[arg(long)]
         include_inaccessible: bool,
+        /// Exit 1 unless the listing is complete: no repository the selector could not decide,
+        /// such as one on a forge without topics. The JSON `summary` says which, per connection.
+        #[arg(long)]
+        require_complete: bool,
     },
     /// Read the default-branch HEAD of repositories: a connection's, or every connection's.
     /// A reconcile records what exists; this reads what each repository's HEAD is now.
@@ -165,6 +171,11 @@ enum RepoCmd {
         wait: bool,
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
+        /// Exit 1 unless every connection's refresh read every HEAD the selector chose: none
+        /// skipped, failed, unfinished, unread or left undecided. The JSON `summary` says which,
+        /// per connection.
+        #[arg(long, requires = "wait")]
+        require_complete: bool,
     },
 }
 
@@ -329,78 +340,112 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             select,
             wait,
             timeout,
+            require_complete,
         }) => {
-            let connections = match connection {
-                Some(c) => vec![api.connection(&c).await?],
+            let named = connection.is_some();
+            let connections = match &connection {
+                Some(c) => vec![api.connection(c).await?],
                 None => api.connections().await?.items,
             };
             let select = Selector::from(select);
-            let mut runs = Vec::new();
-            for c in &connections {
-                if !select.topic.is_empty() && !c.forge.caps().topics && connections.len() > 1 {
-                    eprintln!(
-                        "repoplane: skipping {}: {} has no repository topics",
-                        c.name, c.forge
-                    );
+            // What a topic cannot decide, per connection, before anything is asked. Not for one
+            // named connection on a forge without topics: the API refuses that listing, and the
+            // refresh below says why.
+            let unselected = if select.topic.is_empty()
+                || (named && !connections.iter().all(|c| c.forge.caps().topics))
+            {
+                None
+            } else {
+                let page = api
+                    .repositories(&RepoQuery {
+                        connection: connection.clone(),
+                        select: select.clone(),
+                        limit: Some(1),
+                        ..RepoQuery::default()
+                    })
+                    .await?;
+                Some(coverage::dedupe(page.unselected))
+            };
+            // Every connection is asked, whatever another answered: one the API refuses is
+            // reported, not the end of the command.
+            let mut asked = Vec::new();
+            for c in connections {
+                if !select.topic.is_empty() && !c.forge.caps().topics && !named {
+                    let why = format!("{} has no repository topics", c.forge);
+                    asked.push((c, Asked::Skipped(why)));
                     continue;
                 }
-                let r = api.refresh_heads(&c.id.to_string(), &select).await?;
-                started(&r.id.to_string());
-                runs.push((c.name.clone(), r));
-            }
-            let mut status = ReconcileOrRefresh::default();
-            let mut out_table = String::new();
-            let mut out_json = Vec::new();
-            // One deadline for all of them: --timeout bounds the command, not each refresh.
-            let deadline = Deadline::after(timeout);
-            for (name, r) in runs {
-                let id = r.id.to_string();
-                let r = if wait {
-                    let ask = |w| api.head_refresh_status(&id, w);
-                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
-                } else {
-                    r
+                let a = match api.refresh_heads(&c.id.to_string(), &select).await {
+                    Ok(r) => {
+                        started(&r.id.to_string());
+                        Asked::Run(Box::new(r), wait)
+                    }
+                    Err(e) => Asked::Refused(format!("{e:#}")),
                 };
-                status.see(r.status, wait);
-                if !out_table.is_empty() {
-                    out_table.push('\n');
-                }
-                out_table.push_str(&render::head_refresh(&name, &r));
-                out_json.push(r);
+                asked.push((c, a));
             }
-            print(out, out_table, &out_json)?;
-            return Ok(status.exit());
+            if wait {
+                // One deadline for all of them: --timeout bounds the command, not each refresh.
+                let deadline = Deadline::after(timeout);
+                for (_, a) in &mut asked {
+                    if let Asked::Run(r, _) = a {
+                        let id = r.id.to_string();
+                        let ask = |w| api.head_refresh_status(&id, w);
+                        **r = wait_until(&id, deadline, &resume, ask, |r| r.status).await?;
+                    }
+                }
+            }
+            let names: std::collections::HashMap<_, _> =
+                asked.iter().map(|(c, _)| (c.id, c.name.clone())).collect();
+            let report = coverage::refresh(asked, unselected.as_ref());
+            warn(&report.warnings);
+            let mut table = String::new();
+            for r in &report.items {
+                if !table.is_empty() {
+                    table.push('\n');
+                }
+                table.push_str(&render::head_refresh(&names[&r.connection_id], r));
+            }
+            print(out, table, &report)?;
+            let mut status = ReconcileOrRefresh::default();
+            for c in &report.summary.connections {
+                status.failed |= c.status == coverage::Status::Failed;
+                status.unfinished |= wait && c.status == coverage::Status::Pending;
+            }
+            return Ok(status.exit_requiring(require_complete.then_some(report.complete())));
         }
         Command::Repo(RepoCmd::List {
             connection,
             select,
             include_inaccessible,
+            require_complete,
         }) => {
+            let covered = match &connection {
+                Some(c) => vec![api.connection(c).await?],
+                None => api.connections().await?.items,
+            };
             let mut q = RepoQuery {
                 connection,
                 select: select.into(),
                 include_inaccessible,
-                cursor: None,
+                ..RepoQuery::default()
             };
             let mut items = Vec::new();
+            let mut unselected = Vec::new();
             loop {
                 let page = api.repositories(&q).await?;
-                // Reported on the first page: what the topic could not decide.
-                if q.cursor.is_none() {
-                    for u in &page.unselected {
-                        eprintln!(
-                            "repoplane: not listed: {} repositories of {}: {}",
-                            u.count, u.connection, u.reason
-                        );
-                    }
-                }
                 items.extend(page.items);
+                unselected.extend(page.unselected);
                 match page.next_cursor {
                     Some(c) => q.cursor = Some(c),
                     None => break,
                 }
             }
-            print(out, render::repositories(&items), &items)?;
+            let report = coverage::list(&covered, items, coverage::dedupe(unselected));
+            warn(&report.warnings);
+            print(out, render::repositories(&report.items), &report)?;
+            return Ok(ReconcileOrRefresh::default()
+                .exit_requiring(require_complete.then_some(report.complete())));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -595,6 +640,13 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+/// Each warning on stderr, as the command goes; the JSON carries them too.
+fn warn(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("repoplane: {w}");
+    }
+}
+
 /// The exit code of several runs: failure if any failed, 3 if any is still going.
 #[derive(Default)]
 struct ReconcileOrRefresh {
@@ -603,9 +655,16 @@ struct ReconcileOrRefresh {
 }
 
 impl ReconcileOrRefresh {
-    fn see(&mut self, s: RunStatus, waited: bool) {
-        self.failed |= s == RunStatus::Failed;
-        self.unfinished |= waited && !s.is_terminal();
+    /// As [`Self::exit`]; then, with --require-complete (`Some(complete)`), failure when what
+    /// the command covered is not complete.
+    fn exit_requiring(&self, complete: Option<bool>) -> ExitCode {
+        if !self.failed && !self.unfinished && complete == Some(false) {
+            eprintln!(
+                "repoplane: --require-complete: not complete (see above, or the JSON summary)"
+            );
+            return ExitCode::FAILURE;
+        }
+        self.exit()
     }
 
     fn exit(&self) -> ExitCode {
@@ -798,6 +857,32 @@ mod tests {
             Command::Run(RunCmd::Show { wait: true, .. })
         ));
         assert!(Cli::try_parse_from(["repoplane", "reconcile", "show", id]).is_err());
+    }
+
+    /// A refresh not waited for cannot be complete: --require-complete asks for --wait.
+    #[test]
+    fn require_complete_parses() {
+        Cli::try_parse_from([
+            "repoplane",
+            "repo",
+            "list",
+            "--topic",
+            "node",
+            "--require-complete",
+        ])
+        .unwrap();
+        Cli::try_parse_from([
+            "repoplane",
+            "repo",
+            "refresh-heads",
+            "--wait",
+            "--require-complete",
+        ])
+        .unwrap();
+        assert!(
+            Cli::try_parse_from(["repoplane", "repo", "refresh-heads", "--require-complete"])
+                .is_err()
+        );
     }
 
     #[test]

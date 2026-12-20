@@ -805,7 +805,7 @@ impl Stack {
             "20m",
         ];
         args.extend(filter);
-        let mut runs: Vec<HeadRefresh> = self.cli_json(&args).await?;
+        let mut runs = self.cli_json::<Report<HeadRefresh>>(&args).await?.items;
         anyhow::ensure!(runs.len() == 1, "want one refresh, got {}", runs.len());
         let r = runs.remove(0);
         anyhow::ensure!(
@@ -826,7 +826,32 @@ impl Stack {
         if include_inaccessible {
             args.push("--include-inaccessible");
         }
-        self.cli_json(&args).await
+        Ok(self.cli_json::<Report<Repository>>(&args).await?.items)
+    }
+}
+
+/// What `repo list` and `repo refresh-heads` print with `-o json`: the items, and what they
+/// covered per connection.
+#[derive(Debug, serde::Deserialize)]
+pub struct Report<T> {
+    pub items: Vec<T>,
+    pub summary: Summary,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct Summary {
+    pub complete: bool,
+    pub connections: Vec<serde_json::Value>,
+}
+
+impl Summary {
+    /// The row of the connection named `name`.
+    pub fn of(&self, name: &str) -> anyhow::Result<&serde_json::Value> {
+        self.connections
+            .iter()
+            .find(|c| c["connection"] == name)
+            .ok_or_else(|| anyhow::anyhow!("no summary row for {name}: {:?}", self.connections))
     }
 }
 
