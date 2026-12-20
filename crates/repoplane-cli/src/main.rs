@@ -254,6 +254,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let ctx = context::resolve(cli.context.as_deref(), cli.api_url.as_deref())?;
     let api = Client::new(&ctx)?;
     let out = cli.output;
+    let resume = Resume::new(cli.context.as_deref(), cli.api_url.as_deref());
     match cli.command {
         Command::Connection(ConnectionCmd::Add(a)) => {
             let c = api
@@ -288,7 +289,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let id = r.id.to_string();
             started(&id);
             let r = if wait {
-                wait_until(&id, timeout, |w| api.reconcile_status(&id, w), |r| r.status).await?
+                let deadline = Deadline::after(timeout);
+                let ask = |w| api.reconcile_status(&id, w);
+                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
             } else {
                 r
             };
@@ -304,7 +307,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let id = r.id.to_string();
             started(&id);
             let r = if wait {
-                wait_until(&id, timeout, |w| api.sync_status(&id, w), |r| r.status).await?
+                let deadline = Deadline::after(timeout);
+                let ask = |w| api.sync_status(&id, w);
+                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
             } else {
                 r
             };
@@ -312,10 +317,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(exit_for(r.status, wait));
         }
         Command::Run(RunCmd::Show { id, wait, timeout }) => {
-            return show_run(&api, out, &id, wait.then_some(timeout)).await;
+            let deadline = wait.then(|| Deadline::after(timeout));
+            return show_run(&api, out, &resume, &id, deadline).await;
         }
         Command::Run(RunCmd::Wait { id, timeout }) => {
-            return show_run(&api, out, &id, Some(timeout)).await;
+            let deadline = Deadline::after(timeout);
+            return show_run(&api, out, &resume, &id, Some(deadline)).await;
         }
         Command::Repo(RepoCmd::RefreshHeads {
             connection,
@@ -345,13 +352,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let mut out_table = String::new();
             let mut out_json = Vec::new();
             // One deadline for all of them: --timeout bounds the command, not each refresh.
-            let deadline = Instant::now().checked_add(timeout);
+            let deadline = Deadline::after(timeout);
             for (name, r) in runs {
                 let id = r.id.to_string();
                 let r = if wait {
-                    let left =
-                        deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
-                    wait_until(&id, left, |w| api.head_refresh_status(&id, w), |r| r.status).await?
+                    let ask = |w| api.head_refresh_status(&id, w);
+                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
                 } else {
                     r
                 };
@@ -418,17 +424,32 @@ fn started(id: &str) {
 async fn show_run(
     api: &Client,
     out: Output,
+    resume: &Resume,
     id: &str,
-    wait: Option<Duration>,
+    wait: Option<Deadline>,
 ) -> anyhow::Result<ExitCode> {
     let status = match RunKind::of(id)? {
         RunKind::Reconcile => {
-            let r = fetch(id, wait, |w| api.reconcile_status(id, w), |r| r.status).await?;
+            let r = fetch(
+                id,
+                wait,
+                resume,
+                |w| api.reconcile_status(id, w),
+                |r| r.status,
+            )
+            .await?;
             print(out, render::reconcile(&r), &r)?;
             r.status
         }
         RunKind::HeadRefresh => {
-            let r = fetch(id, wait, |w| api.head_refresh_status(id, w), |r| r.status).await?;
+            let r = fetch(
+                id,
+                wait,
+                resume,
+                |w| api.head_refresh_status(id, w),
+                |r| r.status,
+            )
+            .await?;
             // The table names the connection; the run knows only its id.
             let name = match out {
                 Output::Table => api
@@ -441,7 +462,7 @@ async fn show_run(
             r.status
         }
         RunKind::Sync => {
-            let r = fetch(id, wait, |w| api.sync_status(id, w), |r| r.status).await?;
+            let r = fetch(id, wait, resume, |w| api.sync_status(id, w), |r| r.status).await?;
             print(out, render::sync(&r), &r)?;
             r.status
         }
@@ -449,10 +470,11 @@ async fn show_run(
     Ok(exit_for(status, wait.is_some()))
 }
 
-/// The run's state now, or, given a timeout, once it ends or the timeout passes.
+/// The run's state now, or, given a deadline, once it ends or the deadline passes.
 async fn fetch<T, F, Fut>(
     id: &str,
-    wait: Option<Duration>,
+    wait: Option<Deadline>,
+    resume: &Resume,
     ask: F,
     status: impl Fn(&T) -> RunStatus,
 ) -> anyhow::Result<T>
@@ -461,16 +483,35 @@ where
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
     match wait {
-        Some(timeout) => wait_until(id, timeout, ask, status).await,
+        Some(deadline) => wait_until(id, deadline, resume, ask, status).await,
         None => ask(None).await,
     }
 }
 
-/// Asks with a long wait, again and again, until the run's status is terminal or `timeout`
-/// has passed. A timeout too long to add to now never runs out.
+/// When a command's --timeout runs out. Several waits in one command share one, so the
+/// timeout bounds the command, not each run.
+#[derive(Clone, Copy, Debug)]
+struct Deadline(Option<Instant>);
+
+impl Deadline {
+    /// `timeout` from now; one too long to add to now never runs out.
+    fn after(timeout: Duration) -> Deadline {
+        Deadline(Instant::now().checked_add(timeout))
+    }
+
+    fn left(self) -> Duration {
+        self.0.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        })
+    }
+}
+
+/// Asks with a long wait, again and again, until the run's status is terminal or the deadline
+/// has passed.
 async fn wait_until<T, F, Fut>(
     id: &str,
-    timeout: Duration,
+    deadline: Deadline,
+    resume: &Resume,
     ask: F,
     status: impl Fn(&T) -> RunStatus,
 ) -> anyhow::Result<T>
@@ -478,29 +519,79 @@ where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
-    let deadline = Instant::now().checked_add(timeout);
     loop {
-        let left = deadline.map_or(Duration::MAX, |d| {
-            d.saturating_duration_since(Instant::now())
-        });
-        // The API holds each ask for at most 30 s; at least 1 s, so a wait at its deadline
-        // still asks once more rather than spinning on a zero wait.
-        let r = ask(Some(
-            left.clamp(Duration::from_secs(1), Duration::from_secs(30)),
-        ))
-        .await?;
-        let st = status(&r);
-        let expired = deadline.is_some_and(|d| Instant::now() >= d);
-        if st.is_terminal() || expired {
+        let left = deadline.left();
+        // The API waits in whole seconds, at most 30 per ask. Under a second left is the
+        // deadline: one last look without waiting, so runs past it, one per connection in a
+        // refresh, each cost a request and no wait.
+        if left < Duration::from_secs(1) {
+            let r = ask(None).await?;
+            let st = status(&r);
             if !st.is_terminal() {
                 eprintln!(
-                    "repoplane: {id} still {} when --timeout ran out; it goes on: \
-                     `repoplane run wait {id}` picks it up",
-                    st.as_str()
+                    "repoplane: {id} still {} when --timeout ran out; it goes on: `{}` picks \
+                     it up",
+                    st.as_str(),
+                    resume.command(id)
                 );
             }
             return Ok(r);
         }
+        let r = ask(Some(left.min(Duration::from_secs(30)))).await?;
+        if status(&r).is_terminal() {
+            return Ok(r);
+        }
+    }
+}
+
+/// The command that picks a run up again: `run wait <id>`, with the --context and --api-url
+/// this command was given, so it asks the same API. An API URL that carries credentials, a
+/// query or a fragment is not repeated: a placeholder stands in for it.
+struct Resume {
+    prefix: String,
+}
+
+impl Resume {
+    fn new(context: Option<&str>, api_url: Option<&str>) -> Resume {
+        let mut prefix = String::from("repoplane");
+        if let Some(c) = context {
+            prefix.push_str(" --context ");
+            prefix.push_str(&shell_quote(c));
+        }
+        if let Some(u) = api_url {
+            prefix.push_str(" --api-url ");
+            prefix.push_str(&if safe_to_show(u) {
+                shell_quote(u)
+            } else {
+                "'<the same --api-url>'".to_string()
+            });
+        }
+        Resume { prefix }
+    }
+
+    fn command(&self, id: &str) -> String {
+        format!("{} run wait {}", self.prefix, shell_quote(id))
+    }
+}
+
+/// True when the URL says nothing secret: no user, password, query or fragment.
+fn safe_to_show(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|u| {
+        u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+/// `s` as one POSIX shell word: bare when it holds nothing the shell reads, single-quoted
+/// otherwise.
+fn shell_quote(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-.,:/@%+=".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -565,7 +656,8 @@ mod tests {
         let asked = std::sync::atomic::AtomicU32::new(0);
         let r = wait_until(
             "rec_x",
-            Duration::MAX,
+            Deadline::after(Duration::MAX),
+            &Resume::new(None, None),
             |w| {
                 let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
@@ -583,6 +675,115 @@ mod tests {
         .unwrap();
         assert_eq!(r, RunStatus::Succeeded);
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A wait whose deadline has passed asks once without waiting, and returns what it read,
+    /// terminal or not: `--timeout 0s` and a deadline spent with under a second left alike.
+    #[tokio::test]
+    async fn a_spent_deadline_asks_once_without_waiting() {
+        for timeout in [Duration::ZERO, Duration::from_millis(500)] {
+            for st in [RunStatus::Running, RunStatus::Failed, RunStatus::Succeeded] {
+                let asked = std::sync::Mutex::new(Vec::new());
+                let r = wait_until(
+                    "hrf_x",
+                    Deadline::after(timeout),
+                    &Resume::new(None, None),
+                    |w| {
+                        asked.lock().unwrap().push(w);
+                        async move { Ok(st) }
+                    },
+                    |s| *s,
+                )
+                .await
+                .unwrap();
+                assert_eq!(r, st);
+                assert_eq!(*asked.lock().unwrap(), vec![None], "{timeout:?} {st:?}");
+            }
+        }
+    }
+
+    /// Several runs share one deadline, as `repo refresh-heads` across connections does: once
+    /// the first has spent it, every other asks without waiting, and no ask waits past what is
+    /// left.
+    #[tokio::test]
+    async fn runs_share_one_deadline() {
+        let deadline = Deadline::after(Duration::from_millis(1500));
+        let resume = Resume::new(None, None);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let started = Instant::now();
+        for id in ["hrf_a", "hrf_b", "hrf_c"] {
+            let r = wait_until(
+                id,
+                deadline,
+                &resume,
+                |w| {
+                    asked.lock().unwrap().push((id, w));
+                    let left = deadline.left();
+                    async move {
+                        if let Some(w) = w {
+                            // `left` is read a moment after `wait_until` read it.
+                            let slack = Duration::from_millis(10);
+                            assert!(w <= left + slack, "asked to wait {w:?} with {left:?} left");
+                            // The API holds the ask as long as it was told to.
+                            tokio::time::sleep(w).await;
+                        }
+                        Ok(RunStatus::Running)
+                    }
+                },
+                |s| *s,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r, RunStatus::Running);
+        }
+        // The one long poll, then nothing: well under the 1 s each ask used to add per run.
+        assert!(started.elapsed() < Duration::from_millis(2000));
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        assert!(asked[0].0 == "hrf_a" && asked[0].1.is_some(), "{asked:?}");
+        assert_eq!(
+            &asked[1..],
+            &[("hrf_a", None), ("hrf_b", None), ("hrf_c", None)]
+        );
+    }
+
+    #[test]
+    fn resume_repeats_the_api_it_asked() {
+        let id = "syn_06G9N0B1C2D3E4F5G6H7J8K9MN";
+        assert_eq!(
+            Resume::new(None, None).command(id),
+            format!("repoplane run wait {id}")
+        );
+        assert_eq!(
+            Resume::new(Some("production"), None).command(id),
+            format!("repoplane --context production run wait {id}")
+        );
+        assert_eq!(
+            Resume::new(Some("prod eu"), None).command(id),
+            format!("repoplane --context 'prod eu' run wait {id}")
+        );
+        assert_eq!(
+            Resume::new(Some("it's"), None).command(id),
+            format!(r"repoplane --context 'it'\''s' run wait {id}")
+        );
+        assert_eq!(
+            Resume::new(None, Some("https://repoplane.example.com:8443/api")).command(id),
+            format!("repoplane --api-url https://repoplane.example.com:8443/api run wait {id}")
+        );
+        for secret in [
+            "https://bob:hunter2@repoplane.example.com",
+            "https://tok3n@repoplane.example.com",
+            "https://repoplane.example.com/?token=hunter2",
+            "https://repoplane.example.com/#hunter2",
+            "not a url hunter2",
+        ] {
+            let c = Resume::new(Some("prod"), Some(secret)).command(id);
+            assert!(!c.contains("hunter2") && !c.contains("tok3n"), "{c}");
+            assert_eq!(
+                c,
+                format!("repoplane --context prod --api-url '<the same --api-url>' run wait {id}")
+            );
+        }
     }
 
     #[test]
