@@ -235,6 +235,15 @@ pub struct HeadRefresh {
     /// Some of them, with the forge's reason: at most [`UNREAD_SHOWN`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread_repositories: Vec<UnreadRepository>,
+    /// Active repositories the selector could not decide when the refresh was requested (a
+    /// topic the forge did not report for them): neither targeted nor ruled out. Counted with
+    /// the targets, from the same inventory, so it describes this refresh's selection. `None`
+    /// for a refresh requested before it was recorded.
+    #[serde(default)]
+    pub unselected: Option<i64>,
+    /// Why, when `unselected` is more than 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unselected_reason: Option<String>,
     pub error: Option<String>,
     pub requested_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,

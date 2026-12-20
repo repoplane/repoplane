@@ -196,6 +196,11 @@ pub fn head_refresh(connection: &str, r: &HeadRefresh) -> String {
     if r.unread > 0 {
         n.push(("Unread", r.unread));
     }
+    // Only when there are some, as for unread: a refresh that decided everything looks as before.
+    let unselected = r.unselected.filter(|u| *u > 0);
+    if let Some(u) = unselected {
+        n.push(("Unselected", u));
+    }
     let w = n
         .iter()
         .map(|(_, v)| v.to_string().len())
@@ -207,6 +212,9 @@ pub fn head_refresh(connection: &str, r: &HeadRefresh) -> String {
         out.push_str(&format!("{k:<13}{v:>w$}\n"));
     }
     out.push_str(&unread_lines(r));
+    if let (Some(u), Some(why)) = (unselected, &r.unselected_reason) {
+        out.push_str(&format!("\nunselected  {u} repositories: {why}\n"));
+    }
     out
 }
 
@@ -417,6 +425,8 @@ mod tests {
                 changed: 6,
                 unread: 0,
                 unread_repositories: Vec::new(),
+                unselected: Some(0),
+                unselected_reason: None,
                 error: None,
                 requested_at: now,
                 started_at: None,
@@ -452,6 +462,8 @@ mod tests {
             changed: 0,
             unread: 0,
             unread_repositories: Vec::new(),
+            unselected: Some(0),
+            unselected_reason: None,
             error: None,
             requested_at: now,
             started_at: None,

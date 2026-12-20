@@ -7,7 +7,7 @@ use repoplane_proto::api::{Connection, HeadRefresh, Selector, UNREAD_SHOWN, Unre
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use uuid::Uuid;
 
-use crate::repos::{SelectorArgs, selector_condition};
+use crate::repos::{SelectorArgs, selector_condition, unselected_reason};
 use crate::{Result, Store, StoreError, parse_status};
 
 #[derive(sqlx::FromRow)]
@@ -19,6 +19,8 @@ struct Row {
     observed: i64,
     changed: i64,
     unread: i64,
+    unselected: Option<i64>,
+    unselected_reason: Option<String>,
     error: Option<String>,
     requested_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
@@ -36,6 +38,8 @@ impl Row {
             changed: self.changed,
             unread: self.unread,
             unread_repositories: Vec::new(),
+            unselected: self.unselected,
+            unselected_reason: self.unselected_reason,
             error: self.error,
             requested_at: self.requested_at,
             started_at: self.started_at,
@@ -60,45 +64,56 @@ impl Store {
             )));
         }
         let mut tx = self.pool.begin().await?;
-        let targets: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "select id from repositories
-             where connection_id = $1 and status = 'active'
-               -- Without a locator the worker cannot find a repository again; the next
-               -- reconcile writes one (rows recorded before migration 0002 have none).
-               and locator <> ''
-               and ({})
-             order by full_name",
-            selector_condition(2)
+        // The targets and what the selector cannot decide, in one statement: one snapshot of the
+        // inventory, so the refresh's coverage is of the selection it froze.
+        let cond = selector_condition(2);
+        let (targets, unselected): (Vec<Uuid>, i64) = sqlx::query_as(&format!(
+            "select coalesce(array_agg(id order by full_name)
+                                 -- Without a locator the worker cannot find a repository
+                                 -- again; the next reconcile writes one (rows recorded before
+                                 -- migration 0002 have none).
+                                 filter (where ({cond}) and locator <> ''),
+                             '{{}}'),
+                    count(*) filter (where ({cond}) is null)
+             from repositories
+             where connection_id = $1 and status = 'active'"
         ))
         .bind(connection.id.uuid())
         .bind(&sel.topics)
         .bind(&sel.name_like)
         .bind(sel.archived)
-        .fetch_all(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        let reason = (unselected > 0).then(|| unselected_reason(connection.forge));
         let id = HeadRefreshId::new();
         if targets.is_empty() {
             sqlx::query(
                 "insert into head_refreshes
-                     (id, organization_id, connection_id, status, targets, targeted, started_at, finished_at)
-                 values ($1, $2, $3, 'succeeded', '{}', 0, now(), now())",
+                     (id, organization_id, connection_id, status, targets, targeted, started_at, finished_at,
+                      unselected, unselected_reason)
+                 values ($1, $2, $3, 'succeeded', '{}', 0, now(), now(), $4, $5)",
             )
             .bind(id.uuid())
             .bind(self.org.uuid())
             .bind(connection.id.uuid())
+            .bind(unselected)
+            .bind(&reason)
             .execute(&mut *tx)
             .await?;
         } else {
             sqlx::query(
                 "insert into head_refreshes
-                     (id, organization_id, connection_id, status, targets, targeted)
-                 values ($1, $2, $3, 'queued', $4, $5)",
+                     (id, organization_id, connection_id, status, targets, targeted, unselected,
+                      unselected_reason)
+                 values ($1, $2, $3, 'queued', $4, $5, $6, $7)",
             )
             .bind(id.uuid())
             .bind(self.org.uuid())
             .bind(connection.id.uuid())
             .bind(&targets)
             .bind(targets.len() as i64)
+            .bind(unselected)
+            .bind(&reason)
             .execute(&mut *tx)
             .await?;
         }
@@ -108,8 +123,8 @@ impl Store {
 
     pub async fn head_refresh(&self, id: HeadRefreshId) -> Result<HeadRefresh> {
         let row: Option<Row> = sqlx::query_as(
-            "select id, connection_id, status, targeted, observed, changed, unread, error,
-                    requested_at, started_at, finished_at
+            "select id, connection_id, status, targeted, observed, changed, unread, unselected,
+                    unselected_reason, error, requested_at, started_at, finished_at
              from head_refreshes where organization_id = $1 and id = $2",
         )
         .bind(self.org.uuid())
