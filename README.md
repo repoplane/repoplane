@@ -79,13 +79,32 @@ on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
 `repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
 (`syn_…`). A wait exits 0 when the run succeeded and 1 when it failed.
 
-**Coverage** is reported, never assumed. With `-o json`, `repo list` and `repo refresh-heads`
-print `{"items": [...], "summary": {...}, "warnings": [...]}`: the summary has a row per
-connection, `complete`, `partial` (repositories a topic could not decide, or HEADs the token
-could not read), `skipped` (a forge without topics, in a refresh across connections), `failed`
-or `pending` (a refresh not finished), with its counts. A count nobody knows yet is `null`, not
-0. The warnings are the lines the command also prints on stderr. In CI, `--require-complete`
-exits 1 unless every row is `complete`:
+**Coverage** is reported, never assumed: a run that succeeded is not complete coverage by
+itself. With `-o json`, `repo list` and `repo refresh-heads` print
+`{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`, a row
+per connection with its counts and one status:
+
+| Status        | Meaning |
+|---------------|---------|
+| `complete`    | Everything the selector chose, nothing it could not decide; for a refresh, every target's HEAD observed. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
+| `partial`     | Repositories the selector could not decide (`unselected`), or targets whose HEAD the refresh did not observe: `unread` (the forge refused the token) or `unobserved` (read but not recorded: the default branch changed, the repository went inaccessible, or a later read was recorded first). |
+| `skipped`     | A forge without the selector's capability (topics), in a refresh across connections. |
+| `failed`      | The refresh could not be started, or failed. |
+| `pending`     | The refresh has not finished. |
+| `unavailable` | The refresh started, but its status could not be read; the warning gives the `run wait` that picks it up. |
+| `unknown`     | The connection was never reconciled: its inventory is not known. |
+
+A count nobody knows is `null`, not 0. With no connection at all, `complete` is false. The
+warnings are the lines the command also prints on stderr. Exit codes, the first that applies:
+
+| Exit | When |
+|------|------|
+| `1`  | A run failed or could not be started, or its status could not be read. |
+| `3`  | A run is still going when `--wait` runs out of `--timeout`. |
+| `1`  | `--require-complete` was given and a row is not `complete`. |
+| `0`  | Otherwise. |
+
+In CI:
 
 ```console
 $ repoplane repo refresh-heads --topic node --wait --require-complete -o json

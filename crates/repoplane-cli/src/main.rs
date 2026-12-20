@@ -388,10 +388,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 // One deadline for all of them: --timeout bounds the command, not each refresh.
                 let deadline = Deadline::after(timeout);
                 for (_, a) in &mut asked {
-                    if let Asked::Run(r, _) = a {
-                        let id = r.id.to_string();
-                        let ask = |w| api.head_refresh_status(&id, w);
-                        **r = wait_until(&id, deadline, &resume, ask, |r| r.status).await?;
+                    let Asked::Run(r, _) = a else { continue };
+                    let id = r.id.to_string();
+                    let ask = |w| api.head_refresh_status(&id, w);
+                    // A status that cannot be read is that connection's, not the command's:
+                    // the others are still waited for, under the same deadline.
+                    match wait_until(&id, deadline, &resume, ask, |r| r.status).await {
+                        Ok(now) => **r = now,
+                        Err(e) => {
+                            let last = r.clone();
+                            *a = Asked::Unavailable(last, format!("{e:#}"), resume.command(&id));
+                        }
                     }
                 }
             }
@@ -407,12 +414,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 table.push_str(&render::head_refresh(&names[&r.connection_id], r));
             }
             print(out, table, &report)?;
-            let mut status = ReconcileOrRefresh::default();
-            for c in &report.summary.connections {
-                status.failed |= c.status == coverage::Status::Failed;
-                status.unfinished |= wait && c.status == coverage::Status::Pending;
-            }
-            return Ok(status.exit_requiring(require_complete.then_some(report.complete())));
+            return Ok(exit(report.exit(wait, require_complete)));
         }
         Command::Repo(RepoCmd::List {
             connection,
@@ -444,8 +446,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let report = coverage::list(&covered, items, coverage::dedupe(unselected));
             warn(&report.warnings);
             print(out, render::repositories(&report.items), &report)?;
-            return Ok(ReconcileOrRefresh::default()
-                .exit_requiring(require_complete.then_some(report.complete())));
+            return Ok(exit(report.exit(false, require_complete)));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -647,35 +648,12 @@ fn warn(warnings: &[String]) {
     }
 }
 
-/// The exit code of several runs: failure if any failed, 3 if any is still going.
-#[derive(Default)]
-struct ReconcileOrRefresh {
-    failed: bool,
-    unfinished: bool,
-}
-
-impl ReconcileOrRefresh {
-    /// As [`Self::exit`]; then, with --require-complete (`Some(complete)`), failure when what
-    /// the command covered is not complete.
-    fn exit_requiring(&self, complete: Option<bool>) -> ExitCode {
-        if !self.failed && !self.unfinished && complete == Some(false) {
-            eprintln!(
-                "repoplane: --require-complete: not complete (see above, or the JSON summary)"
-            );
-            return ExitCode::FAILURE;
-        }
-        self.exit()
+/// The exit code a coverage report decided, saying why when it is --require-complete's.
+fn exit(e: coverage::Exit) -> ExitCode {
+    if e == coverage::Exit::Incomplete {
+        eprintln!("repoplane: --require-complete: not complete (see above, or the JSON summary)");
     }
-
-    fn exit(&self) -> ExitCode {
-        if self.failed {
-            ExitCode::FAILURE
-        } else if self.unfinished {
-            ExitCode::from(3)
-        } else {
-            ExitCode::SUCCESS
-        }
-    }
+    ExitCode::from(e.code())
 }
 
 #[cfg(test)]
