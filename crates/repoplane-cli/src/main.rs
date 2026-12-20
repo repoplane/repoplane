@@ -483,9 +483,10 @@ where
         let left = deadline.map_or(Duration::MAX, |d| {
             d.saturating_duration_since(Instant::now())
         });
+        // The API holds each ask for at most 30 s; at least 1 s, so a wait at its deadline
+        // still asks once more rather than spinning on a zero wait.
         let r = ask(Some(
-            left.min(Duration::from_secs(30))
-                .max(Duration::from_secs(1)),
+            left.clamp(Duration::from_secs(1), Duration::from_secs(30)),
         ))
         .await?;
         let st = status(&r);
