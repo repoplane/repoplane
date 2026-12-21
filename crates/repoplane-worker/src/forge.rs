@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use repoplane_flow::activities::{ListPage, ListedPage, Lookup, MAX_RATE_LIMIT_WAIT, ReadHead};
-use repoplane_forge::{Class, ForgeError, Listed, Lister, Transport};
+use repoplane_forge::{ForgeError, Listed, Lister, Transport};
 use repoplane_proto::inventory::{ConnectionSpec, ObservedHead, RepoSnapshot};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -178,7 +178,7 @@ pub async fn read_head(
     let [Listed { snapshot }] = listed;
     let (head, unread) = match answer {
         Ok(head) => (head, None),
-        Err(e) if e.class() == Some(Class::Forbidden) => (None, Some(e.to_string())),
+        Err(e) if e.refuses_the_repository() => (None, Some(e.to_string())),
         Err(e) => return Err(e),
     };
     Ok(ObservedHead {
@@ -275,6 +275,22 @@ mod tests {
         assert!(read_head(&fake, listed("5", "e").snapshot).await.is_err());
         let read = read_head(&fake, listed("6", "f").snapshot).await.unwrap();
         assert!(read.head.is_some() && read.unread.is_none());
+    }
+
+    /// A repository the forge refuses every read of (disabled) is unread too: never an
+    /// observed "no HEAD", which is what an empty repository answers.
+    #[tokio::test]
+    async fn a_disabled_repository_is_unread_not_empty() {
+        let fake = Fake::new(HashMap::new()).unreadable("7");
+        let head = read_head(&fake, listed("7", "g").snapshot).await.unwrap();
+        assert_eq!(head.head, None);
+        assert!(
+            head.unread
+                .as_deref()
+                .is_some_and(|r| r.contains("disabled")),
+            "{:?}",
+            head.unread
+        );
     }
 
     /// A transient failure stays retryable, for Temporal to retry; a refusal does not.

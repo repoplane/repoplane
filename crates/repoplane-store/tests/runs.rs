@@ -676,74 +676,104 @@ async fn a_refresh_keeps_the_coverage_of_its_own_selection(store: &Store) {
 }
 
 /// `status` reads these counts. A HEAD counts as observed while it holds for the current default
-/// branch: an empty repository's "no HEAD" counts, a refused read or a branch change does not,
-/// and a repository no longer listed counts nowhere.
+/// branch: an empty repository's "no HEAD" counts, an unread one or a branch change does not,
+/// and a repository no longer listed counts nowhere. Its age is the worker's read time, not
+/// the time it was recorded, falling back to that for a HEAD recorded without one.
 async fn a_connection_counts_the_heads_of_its_active_repositories(store: &Store) {
+    let at = |secs: i64| Some(chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(secs));
+    let counts = |c: &Connection| (c.repositories, c.heads_observed, c.heads_never_observed);
     let c = connection(store, "q-status").await;
-    assert_eq!(
-        (c.repositories, c.heads_observed, c.heads_never_observed),
-        (0, 0, 0)
-    );
-    assert_eq!(c.oldest_head_observed_at, None);
+    assert_eq!(counts(&c), (0, 0, 0));
+    assert_eq!(c.oldest_head_read_at, None, "an empty connection");
 
-    let all = [
-        repo("read", "main", &[]),
-        repo("empty", "main", &[]),
-        repo("moved", "main", &[]),
-        repo("refused", "main", &[]),
-        repo("gone", "main", &[]),
-    ];
+    let all = ["a", "b", "c", "d", "e", "empty", "legacy"].map(|id| repo(id, "main", &[]));
     reconcile(store, &c, &all).await;
     let c = store.connection("q-status").await.unwrap();
-    assert_eq!(
-        (c.repositories, c.heads_observed, c.heads_never_observed),
-        (5, 0, 5)
-    );
-    assert_eq!(c.oldest_head_observed_at, None);
+    assert_eq!(counts(&c), (7, 0, 7));
+    assert_eq!(c.oldest_head_read_at, None);
 
+    // Read at different times and recorded together, later: `d` was read first but will no
+    // longer be listed; `e` is refused; `legacy` comes from a worker that did not say when.
     let (r, _) = refresh(store, &c, Selector::default()).await;
     let no_head = ObservedHead {
         head: None,
-        ..head("empty", "main", '0')
+        ..head_at("empty", "main", '0', 4000)
     };
     store
         .record_heads(
             r,
             &[
-                head("read", "main", '1'),
+                head_at("a", "main", '1', 1000),
+                head_at("b", "main", '2', 3000),
+                head_at("c", "main", '3', 5000),
+                head_at("d", "main", '4', 500),
+                unread("e", "main"),
                 no_head,
-                head("moved", "main", '2'),
-                unread("refused", "main"),
-                head("gone", "main", '3'),
+                head("legacy", "main", '5'),
             ],
         )
         .await
         .unwrap();
-    let c = store.connection("q-status").await.unwrap();
+    let repos = store
+        .repositories(&RepoFilter {
+            connection: Some(c.id),
+            limit: 100,
+            ..RepoFilter::default()
+        })
+        .await
+        .unwrap()
+        .items;
+    let of = |id: &str| repos.iter().find(|r| r.external_id == id).unwrap();
     assert_eq!(
-        (c.repositories, c.heads_observed, c.heads_never_observed),
-        (5, 4, 1)
+        of("a").head_read_at,
+        at(1000),
+        "the read's time, not the record's"
     );
-    let oldest = c.oldest_head_observed_at.expect("an observed HEAD");
+    assert!(of("a").head_observed_at.unwrap() > at(1000).unwrap());
+    assert_eq!(of("legacy").head_read_at, of("legacy").head_observed_at);
+    assert_eq!(of("e").head_read_at, None);
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (7, 6, 1));
+    assert_eq!(c.oldest_head_read_at, at(500));
 
-    // `moved` changes its default branch and `gone` is no longer listed.
-    reconcile(
-        store,
-        &c,
-        &[
-            repo("read", "main", &[]),
+    // `d` is no longer listed: its read no longer counts, and the oldest is `a`'s.
+    let listed = |branch_of_a: &str| {
+        [
+            repo("a", branch_of_a, &[]),
+            repo("b", "main", &[]),
+            repo("c", "main", &[]),
+            repo("e", "main", &[]),
             repo("empty", "main", &[]),
-            repo("moved", "develop", &[]),
-            repo("refused", "main", &[]),
-        ],
-    )
-    .await;
+            repo("legacy", "main", &[]),
+        ]
+    };
+    reconcile(store, &c, &listed("main")).await;
     let c = store.connection("q-status").await.unwrap();
-    assert_eq!(
-        (c.repositories, c.heads_observed, c.heads_never_observed),
-        (4, 2, 2)
-    );
-    assert_eq!(c.oldest_head_observed_at, Some(oldest));
+    assert_eq!(counts(&c), (6, 5, 1));
+    assert_eq!(c.oldest_head_read_at, at(1000));
+
+    // A refresh that cannot read `b` keeps its HEAD, and its age.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store.record_heads(r, &[unread("b", "main")]).await.unwrap();
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 5, 1));
+    assert_eq!(c.oldest_head_read_at, at(1000));
+
+    // `a` changes its default branch: its HEAD and its age no longer hold, `b`'s is the oldest.
+    reconcile(store, &c, &listed("develop")).await;
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 4, 2));
+    assert_eq!(c.oldest_head_read_at, at(3000));
+
+    // Read again on its new branch, `a` counts again, with its new age.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(r, &[head_at("a", "develop", '6', 6000)])
+        .await
+        .unwrap();
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 5, 1));
+    assert_eq!(c.oldest_head_read_at, at(3000));
     assert_eq!(
         store
             .connections()
@@ -751,6 +781,7 @@ async fn a_connection_counts_the_heads_of_its_active_repositories(store: &Store)
             .unwrap()
             .iter()
             .find(|x| x.id == c.id),
-        Some(&c)
+        Some(&c),
+        "the list counts as the single connection does"
     );
 }

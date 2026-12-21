@@ -34,7 +34,7 @@ pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
     out.join("\n") + "\n"
 }
 
-/// `wide` adds HEAD AGE: how long ago the HEAD was observed, measured from `now`.
+/// `wide` adds HEAD AGE: how long ago the HEAD was read from the forge, measured from `now`.
 pub fn repositories(items: &[Repository], wide: Option<DateTime<Utc>>) -> String {
     let rows: Vec<Vec<String>> = items
         .iter()
@@ -58,7 +58,7 @@ pub fn repositories(items: &[Repository], wide: Option<DateTime<Utc>>) -> String
                 },
             ];
             if let Some(now) = wide {
-                row.insert(4, age(r.head_observed_at, now));
+                row.insert(4, age(r.head_read_at, now));
             }
             row
         })
@@ -96,8 +96,8 @@ pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 /// One row per connection: how old its inventory is, and how much of it has a HEAD.
 ///
 /// ```text
-/// CONNECTION   FORGE    INVENTORY   REPOSITORIES   HEADS   NEVER READ   OLDEST HEAD
-/// lab          github   5m          12             10      2            3h
+/// CONNECTION   FORGE    INVENTORY   REPOS   OBSERVED   NEVER READ   OLDEST HEAD
+/// lab          github   5m          12      10         2            3h
 /// ```
 pub fn status(items: &[Connection], now: DateTime<Utc>) -> String {
     let rows: Vec<Vec<String>> = items
@@ -110,7 +110,7 @@ pub fn status(items: &[Connection], now: DateTime<Utc>) -> String {
                 c.repositories.to_string(),
                 c.heads_observed.to_string(),
                 c.heads_never_observed.to_string(),
-                c.oldest_head_observed_at
+                c.oldest_head_read_at
                     .map(|t| age(Some(t), now))
                     .unwrap_or_else(|| ABSENT.into()),
             ]
@@ -121,8 +121,8 @@ pub fn status(items: &[Connection], now: DateTime<Utc>) -> String {
             "CONNECTION",
             "FORGE",
             "INVENTORY",
-            "REPOSITORIES",
-            "HEADS",
+            "REPOS",
+            "OBSERVED",
             "NEVER READ",
             "OLDEST HEAD",
         ],
@@ -179,8 +179,8 @@ pub fn connection(c: &Connection) -> String {
         ("HEADs observed", c.heads_observed.to_string()),
         ("HEADs never read", c.heads_never_observed.to_string()),
         (
-            "Oldest HEAD",
-            c.oldest_head_observed_at
+            "Oldest HEAD read",
+            c.oldest_head_read_at
                 .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
                 .unwrap_or_else(|| ABSENT.into()),
         ),
@@ -398,6 +398,7 @@ mod tests {
             topics: Some(topics.iter().map(|s| s.to_string()).collect()),
             head: Some(head.into()),
             head_observed_at: None,
+            head_read_at: None,
             empty: false,
             web_url: None,
             status: RepositoryStatus::Active,
@@ -492,11 +493,14 @@ mod tests {
     fn wide_lists_head_age() {
         let now = Utc::now();
         let mut read = repo("o/read", "22d003020c1f", &["node"]);
-        read.head_observed_at = Some(now - chrono::Duration::hours(3));
+        // Read 3h ago, recorded just now: the age is the read's.
+        read.head_read_at = Some(now - chrono::Duration::hours(3));
+        read.head_observed_at = Some(now);
         let mut empty = repo("o/empty", "x", &[]);
         empty.head = None;
         empty.empty = true;
-        empty.head_observed_at = Some(now - chrono::Duration::minutes(5));
+        empty.head_read_at = Some(now - chrono::Duration::minutes(5));
+        empty.head_observed_at = Some(now);
         let never = repo("o/never", "x", &[]);
         let mut never = never;
         never.head = None;
@@ -526,7 +530,7 @@ mod tests {
                 last_reconciled_at: reconciled.map(|m| now - chrono::Duration::minutes(m)),
                 heads_observed: observed,
                 heads_never_observed: never,
-                oldest_head_observed_at: oldest.map(|h| now - chrono::Duration::hours(h)),
+                oldest_head_read_at: oldest.map(|h| now - chrono::Duration::hours(h)),
                 check: None,
             }
         };
@@ -538,9 +542,9 @@ mod tests {
                 ],
                 now
             ),
-            "CONNECTION   FORGE    INVENTORY   REPOSITORIES   HEADS   NEVER READ   OLDEST HEAD\n\
-             lab          github   5m          12             10      2            3h\n\
-             new          github   never       0              0       0            —\n"
+            "CONNECTION   FORGE    INVENTORY   REPOS   OBSERVED   NEVER READ   OLDEST HEAD\n\
+             lab          github   5m          12      10         2            3h\n\
+             new          github   never       0       0          0            —\n"
         );
     }
 

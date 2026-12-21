@@ -874,6 +874,13 @@ pub struct Expected {
     pub archived: bool,
     pub topics: Option<Vec<String>>,
     pub head: Option<String>,
+    /// A disabled Azure DevOps repository: a refresh reports its HEAD unread, never observed.
+    pub unreadable: bool,
+}
+
+/// How many of `want`'s repositories a refresh cannot read.
+pub fn unreadable_count(want: &BTreeMap<String, Expected>) -> i64 {
+    want.values().filter(|e| e.unreadable).count() as i64
 }
 
 /// Every declared repository of both fleets, keyed by the full name the forge gives it.
@@ -899,6 +906,7 @@ pub fn expected(side: &ForgeSide) -> anyhow::Result<BTreeMap<String, Expected>> 
                     archived: r.archived,
                     topics,
                     head: (!r.empty && !unreadable).then(|| r.baseline.clone()),
+                    unreadable,
                 },
             );
         }

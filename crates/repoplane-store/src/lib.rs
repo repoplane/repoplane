@@ -1,6 +1,25 @@
 //! Postgres: the product state — connections, repositories, and the runs that fill them.
 //! Only the API links this crate; a worker never opens a database (ADR 0001).
 
+/// When a repository's HEAD was read, as SQL over the columns of `repositories` (prefixed with
+/// `$p`, such as `r.`): the worker's read time (`head_read_at`), or for a HEAD recorded before
+/// the worker said, the time it was recorded (`head_observed_at`). Null while the HEAD is not
+/// observed, so a default-branch change, which clears `head_observed_at`, clears it too.
+/// Freshness is this; `head_observed_at` stays the database's time, for refresh accounting.
+macro_rules! head_read_at {
+    ($p:literal) => {
+        concat!(
+            "case when ",
+            $p,
+            "head_observed_at is not null then coalesce(",
+            $p,
+            "head_read_at, ",
+            $p,
+            "head_observed_at) end"
+        )
+    };
+}
+
 mod heads;
 mod repos;
 mod runs;
@@ -139,10 +158,11 @@ impl Store {
     }
 
     pub async fn connections(&self) -> Result<Vec<Connection>> {
-        let rows: Vec<ConnectionRow> = sqlx::query_as(CONNECTION_SELECT_ALL)
-            .bind(self.org.uuid())
-            .fetch_all(&self.pool)
-            .await?;
+        let rows: Vec<ConnectionRow> =
+            sqlx::query_as(&format!("{CONNECTION_SELECT} order by c.name"))
+                .bind(self.org.uuid())
+                .fetch_all(&self.pool)
+                .await?;
         rows.into_iter().map(ConnectionRow::into_api).collect()
     }
 
@@ -306,29 +326,24 @@ pub fn normalize_base_url(forge: ForgeKind, given: Option<&str>) -> Result<Strin
 
 // --- rows ------------------------------------------------------------------------------
 
-const CONNECTION_SELECT: &str = "
+/// One connection with its counts over its active repositories; callers append a filter on
+/// the connection (`and c.id = $2`) or an order. Both the list and the single connection read
+/// it, so they cannot count differently.
+const CONNECTION_SELECT: &str = concat!(
+    "
     select c.id, c.name, c.forge, c.org, c.base_url, c.auth, c.queue, c.created_at,
-           c.last_reconciled_at, a.repositories, a.heads_observed, a.oldest_head_observed_at
+           c.last_reconciled_at, a.repositories, a.heads_observed, a.oldest_head_read_at
     from connections c
     cross join lateral (
         select count(*) as repositories,
                count(r.head_observed_at) as heads_observed,
-               min(r.head_observed_at) as oldest_head_observed_at
+               min(",
+    head_read_at!("r."),
+    ") as oldest_head_read_at
         from repositories r where r.connection_id = c.id and r.status = 'active'
     ) a
-    where c.organization_id = $1";
-
-const CONNECTION_SELECT_ALL: &str = "
-    select c.id, c.name, c.forge, c.org, c.base_url, c.auth, c.queue, c.created_at,
-           c.last_reconciled_at, a.repositories, a.heads_observed, a.oldest_head_observed_at
-    from connections c
-    cross join lateral (
-        select count(*) as repositories,
-               count(r.head_observed_at) as heads_observed,
-               min(r.head_observed_at) as oldest_head_observed_at
-        from repositories r where r.connection_id = c.id and r.status = 'active'
-    ) a
-    where c.organization_id = $1 order by c.name";
+    where c.organization_id = $1"
+);
 
 #[derive(sqlx::FromRow)]
 struct ConnectionRow {
@@ -343,7 +358,7 @@ struct ConnectionRow {
     last_reconciled_at: Option<DateTime<Utc>>,
     repositories: i64,
     heads_observed: i64,
-    oldest_head_observed_at: Option<DateTime<Utc>>,
+    oldest_head_read_at: Option<DateTime<Utc>>,
 }
 
 impl ConnectionRow {
@@ -364,7 +379,7 @@ impl ConnectionRow {
             last_reconciled_at: self.last_reconciled_at,
             heads_observed: self.heads_observed,
             heads_never_observed: self.repositories - self.heads_observed,
-            oldest_head_observed_at: self.oldest_head_observed_at,
+            oldest_head_read_at: self.oldest_head_read_at,
             check: None,
         })
     }

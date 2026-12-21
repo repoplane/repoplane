@@ -310,9 +310,18 @@ impl AzureDevops {
 
     /// `{base}/{org}/{project}/_git/{repo}`, from the configured base and the repository's
     /// full name, never from a URL the forge sent. A disabled repository refuses every read, so
-    /// it is not asked.
+    /// it is not asked: its HEAD is unreadable, which is not the "none" of an empty repository.
     fn remote(&self, s: &RepoSnapshot) -> Result<Option<git::Remote>, ForgeError> {
-        let Some(branch) = readable_branch(s).filter(|_| !s.archived) else {
+        if s.archived {
+            return Err(ForgeError::Unreadable {
+                forge: FORGE,
+                message: format!(
+                    "{} is disabled: Azure DevOps refuses every read",
+                    s.full_name
+                ),
+            });
+        }
+        let Some(branch) = readable_branch(s) else {
             return Ok(None);
         };
         let (project, name) = s
@@ -559,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn remotes_skip_disabled_and_empty_repositories() {
+    fn remotes_skip_empty_and_refuse_disabled_repositories() {
         let a = ado(ScriptedTransport::new(|_| panic!("no request expected")));
         let mut s = listed(Some("main"), false).snapshot;
         s.full_name = "org/my project/a b".into();
@@ -569,11 +578,17 @@ mod tests {
             "https://dev.azure.com/org/my%20project/_git/a%20b"
         );
         assert_eq!(r.branch, "main");
+        let disabled = a
+            .remote(&listed(Some("main"), true).snapshot)
+            .err()
+            .expect("a disabled repository is refused");
+        assert!(disabled.refuses_the_repository(), "{disabled}");
+        assert!(!disabled.retryable(), "{disabled}");
         assert!(
-            a.remote(&listed(Some("main"), true).snapshot)
-                .unwrap()
-                .is_none(),
-            "disabled"
+            a.remote(&listed(None, true).snapshot)
+                .err()
+                .is_some_and(|e| e.refuses_the_repository()),
+            "disabled and empty"
         );
         assert!(
             a.remote(&listed(None, false).snapshot).unwrap().is_none(),

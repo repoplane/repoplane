@@ -95,6 +95,7 @@ struct RepoRow {
     topics: Option<Vec<String>>,
     head_sha: Option<String>,
     head_observed_at: Option<DateTime<Utc>>,
+    head_read_at: Option<DateTime<Utc>>,
     empty: bool,
     web_url: Option<String>,
     status: String,
@@ -115,7 +116,8 @@ impl Store {
         let sel = SelectorArgs::new(&f.select)?;
         let rows: Vec<RepoRow> = sqlx::query_as(&format!(
             "select id, connection_id, external_id, full_name, name, default_branch, archived,
-                    topics, head_sha, head_observed_at, empty, web_url, status, first_seen_at, last_seen_at
+                    topics, head_sha, head_observed_at, {} as head_read_at, empty, web_url, status,
+                    first_seen_at, last_seen_at
              from repositories
              where organization_id = $1
                and ($2::uuid is null or connection_id = $2)
@@ -124,6 +126,7 @@ impl Store {
                and ($7::text is null or (full_name, id) > ($7, $8::uuid))
              order by full_name, id
              limit $9",
+            head_read_at!(""),
             selector_condition(3)
         ))
         .bind(self.org.uuid())
@@ -209,6 +212,7 @@ impl RepoRow {
             topics: self.topics,
             head: self.head_sha,
             head_observed_at: self.head_observed_at,
+            head_read_at: self.head_read_at,
             empty: self.empty,
             web_url: self.web_url,
             status: match self.status.as_str() {

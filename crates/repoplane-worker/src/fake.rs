@@ -15,6 +15,8 @@ pub struct Fake {
     failing: HashMap<String, bool>,
     /// Repositories the forge will not let the token read (a 403).
     forbidden: std::collections::HashSet<String>,
+    /// Repositories the forge refuses every read of, whatever the token (disabled).
+    unreadable: std::collections::HashSet<String>,
 }
 
 impl Fake {
@@ -24,7 +26,14 @@ impl Fake {
             asked: Mutex::new(Vec::new()),
             failing: HashMap::new(),
             forbidden: Default::default(),
+            unreadable: Default::default(),
         }
+    }
+
+    /// Makes the forge refuse every read of `id`, as it does a disabled repository.
+    pub fn unreadable(mut self, id: &str) -> Fake {
+        self.unreadable.insert(id.to_string());
+        self
     }
 
     /// Makes the forge refuse the token `id`'s HEAD, and only that one.
@@ -84,6 +93,12 @@ impl Lister for Fake {
         repos
             .iter()
             .map(|r| match self.failing.get(&r.snapshot.external_id) {
+                _ if self.unreadable.contains(&r.snapshot.external_id) => {
+                    Err(ForgeError::Unreadable {
+                        forge: "fake",
+                        message: format!("{} is disabled", r.snapshot.full_name),
+                    })
+                }
                 _ if self.forbidden.contains(&r.snapshot.external_id) => Err(ForgeError::Status {
                     forge: "fake",
                     class: repoplane_forge::Class::Forbidden,

@@ -128,6 +128,8 @@ impl Store {
                                      then null else repositories.head_sha end,
                      head_observed_at = case when repositories.default_branch is distinct from excluded.default_branch
                                              then null else repositories.head_observed_at end,
+                     head_read_at = case when repositories.default_branch is distinct from excluded.default_branch
+                                         then null else repositories.head_read_at end,
                      default_branch = excluded.default_branch, archived = excluded.archived,
                      topics = excluded.topics, empty = excluded.empty,
                      web_url = excluded.web_url, locator = excluded.locator,

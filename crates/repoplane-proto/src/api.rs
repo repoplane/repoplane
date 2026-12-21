@@ -63,8 +63,9 @@ pub struct Connection {
     /// Active repositories whose HEAD was never observed, or not since their
     /// default branch changed.
     pub heads_never_observed: i64,
-    /// The oldest observation among `heads_observed`; null when there is none.
-    pub oldest_head_observed_at: Option<DateTime<Utc>>,
+    /// When the least recently read of `heads_observed` was read (see
+    /// [`Repository::head_read_at`]); null when there is none.
+    pub oldest_head_read_at: Option<DateTime<Utc>>,
     /// Only in the answer to adding the connection, unless the check was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<ConnectionCheck>,
@@ -140,11 +141,15 @@ pub struct Repository {
     /// repository with none.
     pub topics: Option<Vec<String>>,
     /// The default-branch HEAD commit as last observed by a head refresh; `None` until one has,
-    /// and for an empty repository or one whose HEAD the forge will not tell (a disabled Azure
-    /// DevOps repository). A reconcile does not read it, and clears it when the default branch
-    /// changes, since it described another branch.
+    /// and for an empty repository. A refresh that cannot read it (a refused token, a disabled
+    /// Azure DevOps repository) reports it unread and keeps this one. A reconcile does not read
+    /// it, and clears it when the default branch changes, since it described another branch.
     pub head: Option<String>,
+    /// When the API recorded `head`, by the database's clock: what refresh accounting uses.
     pub head_observed_at: Option<DateTime<Utc>>,
+    /// When `head` was read from the forge, by the worker's clock: how fresh it is. The time it
+    /// was recorded for a HEAD recorded before workers said; `None` while no HEAD is observed.
+    pub head_read_at: Option<DateTime<Utc>>,
     pub empty: bool,
     pub web_url: Option<String>,
     pub status: RepositoryStatus,
