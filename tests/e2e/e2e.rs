@@ -1624,6 +1624,42 @@ async fn archived(s: &Suite) -> anyhow::Result<()> {
             before.head_read_at
         );
     }
+    // Only the archived ones: on Azure DevOps every target is disabled, which says nothing
+    // about the token. The refresh succeeds, partial: exit 0, and 1 with --require-complete.
+    let only = s
+        .stack
+        .refresh_heads(&s.connection, &["--archived", "true"])
+        .await?;
+    let readable = s.side.forge != ForgeKind::Azuredevops;
+    anyhow::ensure!(
+        only.targeted >= 2
+            && if readable {
+                only.observed == only.targeted && only.unread == 0
+            } else {
+                only.observed == 0 && only.unread == only.targeted
+            },
+        "a refresh of the archived repositories: targeted {}, observed {}, unread {}",
+        only.targeted,
+        only.observed,
+        only.unread
+    );
+    let (code, _, _) = s
+        .stack
+        .cli_exit::<Report<HeadRefresh>>(&[
+            "repo",
+            "refresh-heads",
+            "--connection",
+            &s.connection,
+            "--archived",
+            "true",
+            "--wait",
+            "--require-complete",
+        ])
+        .await?;
+    anyhow::ensure!(
+        code == Some(if readable { 0 } else { 1 }),
+        "--require-complete on the archived repositories exited {code:?}"
+    );
     Ok(())
 }
 

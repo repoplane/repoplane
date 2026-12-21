@@ -309,9 +309,13 @@ impl AzureDevops {
     }
 
     /// `{base}/{org}/{project}/_git/{repo}`, from the configured base and the repository's
-    /// full name, never from a URL the forge sent. A disabled repository refuses every read, so
-    /// it is not asked: its HEAD is unreadable, which is not the "none" of an empty repository.
+    /// full name, never from a URL the forge sent. An empty repository (no default branch) has
+    /// no HEAD, disabled or not, and is not asked. A disabled one refuses every read, so it is
+    /// not asked either: its HEAD is unreadable, which is not the "none" of an empty repository.
     fn remote(&self, s: &RepoSnapshot) -> Result<Option<git::Remote>, ForgeError> {
+        if s.empty {
+            return Ok(None);
+        }
         if s.archived {
             return Err(ForgeError::Unreadable {
                 forge: FORGE,
@@ -585,10 +589,8 @@ mod tests {
         assert!(disabled.refuses_the_repository(), "{disabled}");
         assert!(!disabled.retryable(), "{disabled}");
         assert!(
-            a.remote(&listed(None, true).snapshot)
-                .err()
-                .is_some_and(|e| e.refuses_the_repository()),
-            "disabled and empty"
+            a.remote(&listed(None, true).snapshot).unwrap().is_none(),
+            "disabled and empty: known to have no HEAD"
         );
         assert!(
             a.remote(&listed(None, false).snapshot).unwrap().is_none(),

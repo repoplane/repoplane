@@ -71,7 +71,10 @@ it left active, as one run. Each step is also a command of its own:
   shows the last HEAD observed, or `—` until one has been; `--wide` adds how long ago it was
   read (`never` until it has been). A HEAD the forge will not let a refresh read (a refused
   token, a disabled Azure DevOps repository) is reported *unread*, and the one already recorded
-  stays, with its age: it is never taken for an empty repository's "no HEAD".
+  stays, with its age: it is never taken for an empty repository's "no HEAD". A refresh fails
+  for unread HEADs only when the forge refused the token and gave it no HEAD: a missing
+  permission. Repositories the forge refuses whatever the token (disabled) leave it partial,
+  even when they are all it targeted.
 
 **`status`** says how fresh each connection is, and starts nothing: how long ago its inventory
 was reconciled, its active repositories (REPOS), how many have a HEAD observed on their current

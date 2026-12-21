@@ -42,6 +42,34 @@ pub struct HeadTarget {
     pub repo: RepoSnapshot,
 }
 
+/// Why a HEAD was not read. Both leave it unread and the coverage partial; only a refusal of the
+/// token says anything about the token.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UnreadKind {
+    /// The forge refused this token this repository (a 403): a token every repository
+    /// refuses lacks a permission.
+    #[default]
+    Refused,
+    /// The forge refuses every read of this repository, whatever the token (a disabled Azure
+    /// DevOps repository).
+    Unavailable,
+}
+
+impl UnreadKind {
+    pub fn is_refused(&self) -> bool {
+        *self == UnreadKind::Refused
+    }
+
+    /// As the store writes it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnreadKind::Refused => "refused",
+            UnreadKind::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// A default-branch HEAD as the forge answered it; `None` for an empty repository.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ObservedHead {
@@ -50,10 +78,14 @@ pub struct ObservedHead {
     /// branch, this HEAD describes the old one and is dropped.
     pub branch: Option<String>,
     pub head: Option<String>,
-    /// Why the forge would not let this token read this repository, when it would not (a
-    /// 403): the HEAD is not known, and the one recorded before stays.
+    /// Why the forge would not let this repository be read, when it would not: the HEAD is not
+    /// known, and the one recorded before stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
+    /// What kind of refusal `unread` is. Absent, as in histories recorded before it was said,
+    /// it is [`UnreadKind::Refused`]: then only a 403 left a HEAD unread.
+    #[serde(default, skip_serializing_if = "UnreadKind::is_refused")]
+    pub unread_kind: UnreadKind,
     /// When the worker had the forge's answer, by its own clock. A HEAD read before the one
     /// already recorded is dropped, however late it arrives. Absent from a worker that does not
     /// say, and from histories recorded before it did.
