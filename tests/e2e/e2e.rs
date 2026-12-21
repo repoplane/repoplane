@@ -332,12 +332,32 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
         .refresh_heads(&s.connection, &["--topic", "node", "--require-complete"])
         .await?;
     anyhow::ensure!(
-        node > 0 && h.targeted == node && h.observed == node && h.changed == 0,
-        "targeted {}, observed {}, changed {}; {node} repositories carry the topic",
+        node > 0
+            && h.targeted == node
+            && h.observed == node
+            && h.changed == 0
+            && h.unselected == Some(0),
+        "targeted {}, observed {}, changed {}, unselected {:?}; {node} repositories carry the \
+         topic",
         h.targeted,
         h.observed,
-        h.changed
+        h.changed,
+        h.unselected
     );
+    // The refresh keeps the coverage of its own selection: shown again by id, it is the same.
+    let id = h.id.to_string();
+    for args in [vec!["run", "show", &id], vec!["run", "wait", &id]] {
+        let again: HeadRefresh = s.stack.cli_json(&args).await?;
+        anyhow::ensure!(
+            (again.targeted, again.unselected) == (h.targeted, h.unselected),
+            "{}: targeted {}, unselected {:?}; the refresh said {} and {:?}",
+            args.join(" "),
+            again.targeted,
+            again.unselected,
+            h.targeted,
+            h.unselected
+        );
+    }
     Ok(())
 }
 
@@ -621,7 +641,7 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
                     && r.items.is_empty()
                     && row["status"] == "skipped"
                     && row["targeted"].is_null()
-                    && row["unselected"] == active,
+                    && row["unselected"].is_null(),
                 "refresh-heads --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
                 r.summary,
                 r.warnings

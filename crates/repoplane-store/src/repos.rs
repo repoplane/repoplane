@@ -27,6 +27,16 @@ pub struct RepoPage {
     pub unselected: Vec<Unselected>,
 }
 
+/// Why a selector could not decide a connection's repositories: a topic on a forge that has none,
+/// or on one that did not report them for these repositories.
+pub(crate) fn unselected_reason(forge: ForgeKind) -> String {
+    if forge.caps().topics {
+        format!("{forge} did not report their topics")
+    } else {
+        format!("{forge} has no repository topics")
+    }
+}
+
 /// A selector as a SQL condition on `repositories` (ADR 0015), its parameters numbered from
 /// `first`: topics, name pattern, archived. True selects; null is unknown (a forge without
 /// topics); false rules out, whatever else is unknown.
@@ -179,7 +189,7 @@ impl Store {
                 Ok(Unselected {
                     connection,
                     count,
-                    reason: format!("{forge} has no repository topics"),
+                    reason: unselected_reason(forge),
                 })
             })
             .collect()

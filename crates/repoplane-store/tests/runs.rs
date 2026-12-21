@@ -34,6 +34,7 @@ async fn runs() {
     a_refresh_refused_everything_fails(&store).await;
     a_head_read_before_the_recorded_one_is_dropped(&store).await;
     a_selector_chooses_and_counts_what_it_cannot_say(&store).await;
+    a_refresh_keeps_the_coverage_of_its_own_selection(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -593,5 +594,82 @@ async fn a_selector_chooses_and_counts_what_it_cannot_say(store: &Store) {
             .request_head_refresh(&ado, &sel(&["sel-node"], None, None))
             .await
             .is_err()
+    );
+}
+
+/// A refresh counts what its selector could not decide in the statement that freezes its
+/// targets, and keeps that count: a reconcile after it, which could change both, changes
+/// neither. A forge with topics that did not report a repository's says so.
+async fn a_refresh_keeps_the_coverage_of_its_own_selection(store: &Store) {
+    let c = connection_of(store, "q-cover", ForgeKind::Github).await;
+    let unknown = |id: &str| RepoSnapshot {
+        topics: None,
+        ..repo(id, "main", &[])
+    };
+    reconcile(
+        store,
+        &c,
+        &[
+            repo("node-api", "main", &["cover-node"]),
+            repo("go-api", "main", &["cover-go"]),
+            unknown("mystery-a"),
+            unknown("mystery-b"),
+        ],
+    )
+    .await;
+    let topic = Selector {
+        topic: vec!["cover-node".into()],
+        ..Selector::default()
+    };
+    let (id, targets) = refresh(store, &c, topic.clone()).await;
+    assert_eq!(targets, ["node-api"]);
+    let r = store.head_refresh(id).await.unwrap();
+    assert_eq!((r.targeted, r.unselected), (1, Some(2)));
+    assert_eq!(
+        r.unselected_reason.as_deref(),
+        Some("github did not report their topics")
+    );
+
+    // The forge now reports every topic, and a second repository carries the topic: the
+    // refresh already requested still describes the selection it froze.
+    reconcile(
+        store,
+        &c,
+        &[
+            repo("node-api", "main", &["cover-node"]),
+            repo("go-api", "main", &["cover-go"]),
+            repo("mystery-a", "main", &["cover-node"]),
+            repo("mystery-b", "main", &[]),
+        ],
+    )
+    .await;
+    let again = store.head_refresh(id).await.unwrap();
+    assert_eq!(
+        (again.targeted, again.unselected, again.unselected_reason),
+        (1, Some(2), r.unselected_reason.clone())
+    );
+    // A new one sees the new inventory: two targets, nothing undecided.
+    let fresh = store.request_head_refresh(&c, &topic).await.unwrap();
+    assert_eq!((fresh.targeted, fresh.unselected), (2, Some(0)));
+    assert_eq!(fresh.unselected_reason, None);
+    // Without a topic, nothing is undecided; with nothing to read, the count is still kept.
+    let all = store
+        .request_head_refresh(&c, &Selector::default())
+        .await
+        .unwrap();
+    assert_eq!(all.unselected, Some(0));
+    let nothing = store
+        .request_head_refresh(
+            &c,
+            &Selector {
+                topic: vec!["cover-none".into()],
+                ..Selector::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (nothing.status, nothing.targeted, nothing.unselected),
+        (RunStatus::Succeeded, 0, Some(0))
     );
 }

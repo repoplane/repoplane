@@ -343,29 +343,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             require_complete,
         }) => {
             let named = connection.is_some();
-            let connections = match &connection {
-                Some(c) => vec![api.connection(c).await?],
+            let connections = match connection {
+                Some(c) => vec![api.connection(&c).await?],
                 None => api.connections().await?.items,
             };
             let select = Selector::from(select);
-            // What a topic cannot decide, per connection, before anything is asked. Not for one
-            // named connection on a forge without topics: the API refuses that listing, and the
-            // refresh below says why.
-            let unselected = if select.topic.is_empty()
-                || (named && !connections.iter().all(|c| c.forge.caps().topics))
-            {
-                None
-            } else {
-                let page = api
-                    .repositories(&RepoQuery {
-                        connection: connection.clone(),
-                        select: select.clone(),
-                        limit: Some(1),
-                        ..RepoQuery::default()
-                    })
-                    .await?;
-                Some(coverage::dedupe(page.unselected))
-            };
             // Every connection is asked, whatever another answered: one the API refuses is
             // reported, not the end of the command.
             let mut asked = Vec::new();
@@ -404,7 +386,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             let names: std::collections::HashMap<_, _> =
                 asked.iter().map(|(c, _)| (c.id, c.name.clone())).collect();
-            let report = coverage::refresh(asked, unselected.as_ref());
+            let report = coverage::refresh(asked);
             warn(&report.warnings);
             let mut table = String::new();
             for r in &report.items {

@@ -239,21 +239,13 @@ pub enum Asked {
     Unavailable(Box<HeadRefresh>, String, String),
 }
 
-/// `repo refresh-heads`. `unselected` is what the selector could not decide per connection, or
-/// `None` when it was not asked (a selector without topics decides every repository).
-pub fn refresh(
-    asked: Vec<(Connection, Asked)>,
-    unselected: Option<&BTreeMap<String, Unselected>>,
-) -> Report<HeadRefresh, RefreshCoverage> {
+/// `repo refresh-heads`. What each refresh's selector could not decide comes with the refresh,
+/// counted by the API with its targets: a connection not asked has no count.
+pub fn refresh(asked: Vec<(Connection, Asked)>) -> Report<HeadRefresh, RefreshCoverage> {
     let mut items = Vec::new();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
     for (c, a) in asked {
-        // Without topics in the selector, nothing is undecided: a known 0.
-        let u = match unselected {
-            Some(m) => m.get(&c.name).map(|u| u.count).or(Some(0)),
-            None => Some(0),
-        };
         let mut row = RefreshCoverage {
             connection: c.name.clone(),
             forge: c.forge,
@@ -263,7 +255,7 @@ pub fn refresh(
             observed: None,
             unread: None,
             unobserved: None,
-            unselected: u,
+            unselected: None,
             reason: None,
         };
         match a {
@@ -276,8 +268,6 @@ pub fn refresh(
                 warnings.push(format!("no refresh for {}: {e}", c.name));
                 row.status = Status::Failed;
                 row.reason = Some(e);
-                // Nothing was selected: what it would have left undecided does not apply.
-                row.unselected = None;
             }
             Asked::Unavailable(r, e, resume) => {
                 warnings.push(format!(
@@ -288,11 +278,14 @@ pub fn refresh(
                 row.run = Some(r.id);
                 // Frozen when the refresh was created: known whatever it has done since.
                 row.targeted = Some(r.targeted);
+                row.unselected = r.unselected;
                 row.reason = Some(e);
             }
             Asked::Run(r, waited) => {
                 row.run = Some(r.id);
                 row.targeted = Some(r.targeted);
+                row.unselected = r.unselected;
+                let u = r.unselected;
                 match r.status {
                     RunStatus::Succeeded => {
                         let unobserved = (r.targeted - r.observed - r.unread).max(0);
@@ -313,7 +306,9 @@ pub fn refresh(
                                 c.name, r.targeted, r.id
                             ));
                         }
-                        if r.observed < r.targeted || u.is_some_and(|n| n > 0) {
+                        // A refresh that does not say what its selector left undecided (one
+                        // requested before the API counted it) cannot be shown complete.
+                        if r.observed < r.targeted || u != Some(0) {
                             row.status = Status::Partial;
                         }
                         if c.last_reconciled_at.is_none() {
@@ -336,15 +331,17 @@ pub fn refresh(
                         row.reason = Some(format!("{} {}", r.id, r.status.as_str()));
                     }
                 }
-                if let Some(n) = u.filter(|n| *n > 0)
-                    && let Some(uu) = unselected.and_then(|m| m.get(&c.name))
-                {
+                if let Some(n) = u.filter(|n| *n > 0) {
+                    let why = r
+                        .unselected_reason
+                        .clone()
+                        .unwrap_or_else(|| "the selector could not decide them".into());
                     warnings.push(format!(
-                        "not refreshed: {n} repositories of {}: {}",
-                        c.name, uu.reason
+                        "not refreshed: {n} repositories of {}: {why}",
+                        c.name
                     ));
                     if row.reason.is_none() {
-                        row.reason = Some(uu.reason.clone());
+                        row.reason = Some(why);
                     }
                 }
                 items.push(*r);
@@ -416,6 +413,8 @@ mod tests {
             changed: 0,
             unread,
             unread_repositories: Vec::new(),
+            unselected: Some(0),
+            unselected_reason: None,
             error: (status == RunStatus::Failed).then(|| "the token was refused".into()),
             requested_at: Utc::now(),
             started_at: None,
@@ -467,24 +466,21 @@ mod tests {
         let ado = conn("ado", ForgeKind::Azuredevops);
         let lab = conn("lab", ForgeKind::Forgejo);
         let down = conn("down", ForgeKind::Gitlab);
-        let r = refresh(
-            vec![
-                (
-                    gh.clone(),
-                    Asked::Run(Box::new(run(&gh, RunStatus::Queued, 12, 0)), false),
-                ),
-                (
-                    ado.clone(),
-                    Asked::Skipped("azuredevops has no repository topics".into()),
-                ),
-                (
-                    lab.clone(),
-                    Asked::Run(Box::new(run(&lab, RunStatus::Succeeded, 5, 2)), true),
-                ),
-                (down.clone(), Asked::Refused("the API answered 502".into())),
-            ],
-            Some(&dedupe([unselected("ado", 7)])),
-        );
+        let r = refresh(vec![
+            (
+                gh.clone(),
+                Asked::Run(Box::new(run(&gh, RunStatus::Queued, 12, 0)), false),
+            ),
+            (
+                ado.clone(),
+                Asked::Skipped("azuredevops has no repository topics".into()),
+            ),
+            (
+                lab.clone(),
+                Asked::Run(Box::new(run(&lab, RunStatus::Succeeded, 5, 2)), true),
+            ),
+            (down.clone(), Asked::Refused("the API answered 502".into())),
+        ]);
         assert!(!r.complete());
         assert_eq!(r.items.len(), 2, "runs only");
         let json = serde_json::to_value(&r).unwrap();
@@ -496,8 +492,8 @@ mod tests {
         assert!(gh["observed"].is_null() && gh["unread"].is_null());
         let ado = row("ado");
         assert_eq!(ado["status"], "skipped");
-        assert!(ado["targeted"].is_null());
-        assert_eq!(ado["unselected"], 7);
+        // Not asked: what its selector would leave undecided is not known.
+        assert!(ado["targeted"].is_null() && ado["unselected"].is_null());
         let lab = row("lab");
         assert_eq!(lab["status"], "partial");
         assert_eq!(
@@ -519,13 +515,10 @@ mod tests {
     #[test]
     fn a_refresh_that_read_everything_is_complete() {
         let gh = conn("gh", ForgeKind::Github);
-        let r = refresh(
-            vec![(
-                gh.clone(),
-                Asked::Run(Box::new(run(&gh, RunStatus::Succeeded, 4, 0)), true),
-            )],
-            None,
-        );
+        let r = refresh(vec![(
+            gh.clone(),
+            Asked::Run(Box::new(run(&gh, RunStatus::Succeeded, 4, 0)), true),
+        )]);
         assert!(r.complete() && r.warnings.is_empty());
         assert_eq!(r.summary.connections[0].unselected, Some(0));
     }
@@ -535,16 +528,25 @@ mod tests {
     #[test]
     fn undecided_repositories_make_a_refresh_partial() {
         let gh = conn("gh", ForgeKind::Github);
-        let r = refresh(
-            vec![(
-                gh.clone(),
-                Asked::Run(Box::new(run(&gh, RunStatus::Succeeded, 4, 0)), true),
-            )],
-            Some(&dedupe([unselected("gh", 3)])),
-        );
+        let mut undecided = run(&gh, RunStatus::Succeeded, 4, 0);
+        undecided.unselected = Some(3);
+        undecided.unselected_reason = Some("github did not report their topics".into());
+        let r = refresh(vec![(gh.clone(), Asked::Run(Box::new(undecided), true))]);
         assert!(!r.complete());
         assert_eq!(r.summary.connections[0].status, Status::Partial);
         assert_eq!(r.summary.connections[0].unselected, Some(3));
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("3 repositories of gh: github did not report their topics"))
+        );
+
+        // A refresh from before the API counted it: unknown, so not complete.
+        let mut old = run(&gh, RunStatus::Succeeded, 4, 0);
+        old.unselected = None;
+        let r = refresh(vec![(gh.clone(), Asked::Run(Box::new(old), true))]);
+        assert_eq!(r.summary.connections[0].status, Status::Partial);
+        assert_eq!(r.summary.connections[0].unselected, None);
     }
 
     fn succeeded(c: &Connection, targeted: i64, observed: i64, unread: i64) -> Asked {
@@ -558,7 +560,7 @@ mod tests {
     #[test]
     fn a_success_that_missed_targets_is_partial() {
         let gh = conn("gh", ForgeKind::Github);
-        let r = refresh(vec![(gh.clone(), succeeded(&gh, 100, 97, 0))], None);
+        let r = refresh(vec![(gh.clone(), succeeded(&gh, 100, 97, 0))]);
         let row = &r.summary.connections[0];
         assert_eq!(row.status, Status::Partial);
         assert_eq!(
@@ -575,7 +577,7 @@ mod tests {
         // The run succeeded: without --require-complete, that is a success.
         assert_eq!(r.exit(true, false), Exit::Ok);
 
-        let all = refresh(vec![(gh.clone(), succeeded(&gh, 100, 100, 0))], None);
+        let all = refresh(vec![(gh.clone(), succeeded(&gh, 100, 100, 0))]);
         assert!(all.complete());
         assert_eq!(all.summary.connections[0].unobserved, Some(0));
         assert_eq!(all.exit(true, true), Exit::Ok);
@@ -590,21 +592,18 @@ mod tests {
         let ado = conn("ado", ForgeKind::Azuredevops);
         let lost = run(&gl, RunStatus::Queued, 8, 0);
         let lost_id = lost.id;
-        let r = refresh(
-            vec![
-                (gh.clone(), succeeded(&gh, 4, 4, 0)),
-                (
-                    gl.clone(),
-                    Asked::Unavailable(
-                        Box::new(lost),
-                        "the API answered 502 Bad Gateway".into(),
-                        format!("repoplane run wait {lost_id}"),
-                    ),
+        let r = refresh(vec![
+            (gh.clone(), succeeded(&gh, 4, 4, 0)),
+            (
+                gl.clone(),
+                Asked::Unavailable(
+                    Box::new(lost),
+                    "the API answered 502 Bad Gateway".into(),
+                    format!("repoplane run wait {lost_id}"),
                 ),
-                (ado.clone(), succeeded(&ado, 3, 3, 0)),
-            ],
-            None,
-        );
+            ),
+            (ado.clone(), succeeded(&ado, 3, 3, 0)),
+        ]);
         assert_eq!(r.summary.connections.len(), 3);
         assert_eq!(r.items.len(), 2, "what was read");
         let json = serde_json::to_value(&r).unwrap();
@@ -629,31 +628,22 @@ mod tests {
     fn exits_in_order() {
         let gh = conn("gh", ForgeKind::Github);
         let pending = || Asked::Run(Box::new(run(&gh, RunStatus::Running, 2, 0)), true);
-        let failed = refresh(
-            vec![
-                (gh.clone(), pending()),
-                (gh.clone(), Asked::Refused("502".into())),
-            ],
-            None,
-        );
+        let failed = refresh(vec![
+            (gh.clone(), pending()),
+            (gh.clone(), Asked::Refused("502".into())),
+        ]);
         assert_eq!(failed.exit(true, true), Exit::Failed);
-        let waiting = refresh(
-            vec![
-                (gh.clone(), pending()),
-                (gh.clone(), succeeded(&gh, 2, 1, 1)),
-            ],
-            None,
-        );
+        let waiting = refresh(vec![
+            (gh.clone(), pending()),
+            (gh.clone(), succeeded(&gh, 2, 1, 1)),
+        ]);
         assert_eq!(waiting.exit(true, true), Exit::Unfinished);
         assert_eq!(waiting.exit(true, true).code(), 3);
         // Not waited for: not a timeout, but not complete either.
-        let detached = refresh(
-            vec![(
-                gh.clone(),
-                Asked::Run(Box::new(run(&gh, RunStatus::Queued, 2, 0)), false),
-            )],
-            None,
-        );
+        let detached = refresh(vec![(
+            gh.clone(),
+            Asked::Run(Box::new(run(&gh, RunStatus::Queued, 2, 0)), false),
+        )]);
         assert_eq!(detached.exit(false, false), Exit::Ok);
         assert_eq!(detached.exit(false, true), Exit::Incomplete);
     }
@@ -667,7 +657,7 @@ mod tests {
         assert!(!none.complete());
         assert_eq!(none.exit(false, true), Exit::Incomplete);
         assert!(none.warnings.iter().any(|w| w.contains("no connection")));
-        let none = refresh(Vec::new(), None);
+        let none = refresh(Vec::new());
         assert!(!none.complete());
 
         let mut fresh = conn("fresh", ForgeKind::Github);
@@ -680,7 +670,7 @@ mod tests {
         assert!(!r.complete());
         assert!(r.warnings.iter().any(|w| w.contains("never reconciled")));
         // A refresh of it targets nothing and succeeds: still not known to be complete.
-        let r = refresh(vec![(fresh.clone(), succeeded(&fresh, 0, 0, 0))], None);
+        let r = refresh(vec![(fresh.clone(), succeeded(&fresh, 0, 0, 0))]);
         assert_eq!(r.summary.connections[0].status, Status::Unknown);
         assert_eq!(r.exit(true, true), Exit::Incomplete);
 
@@ -688,7 +678,7 @@ mod tests {
         let r = list(std::slice::from_ref(&empty), Vec::new(), BTreeMap::new());
         assert!(r.complete());
         assert_eq!(r.summary.connections[0].listed, Some(0));
-        let r = refresh(vec![(empty.clone(), succeeded(&empty, 0, 0, 0))], None);
+        let r = refresh(vec![(empty.clone(), succeeded(&empty, 0, 0, 0))]);
         assert!(r.complete());
     }
 }

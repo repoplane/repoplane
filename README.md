@@ -94,7 +94,9 @@ per connection with its counts and one status:
 | `unavailable` | The refresh started, but its status could not be read; the warning gives the `run wait` that picks it up. |
 | `unknown`     | The connection was never reconciled: its inventory is not known. |
 
-A count nobody knows is `null`, not 0. With no connection at all, `complete` is false. The
+A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one
+read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
+reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all, `complete` is false. The
 warnings are the lines the command also prints on stderr. Exit codes, the first that applies:
 
 | Exit | When |
