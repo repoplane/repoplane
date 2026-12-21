@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use repoplane_flow::activities::{ListPage, ListedPage, Lookup, MAX_RATE_LIMIT_WAIT, ReadHead};
-use repoplane_forge::{Class, ForgeError, Listed, Lister, Transport};
-use repoplane_proto::inventory::{ConnectionSpec, ObservedHead, RepoSnapshot};
+use repoplane_forge::{ForgeError, Listed, Lister, Transport};
+use repoplane_proto::inventory::{ConnectionSpec, ObservedHead, RepoSnapshot, UnreadKind};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -176,9 +176,12 @@ pub async fn read_head(
         .next()
         .ok_or_else(|| ForgeError::protocol("worker", "heads() answered for no repository"))?;
     let [Listed { snapshot }] = listed;
-    let (head, unread) = match answer {
-        Ok(head) => (head, None),
-        Err(e) if e.class() == Some(Class::Forbidden) => (None, Some(e.to_string())),
+    let (head, unread, unread_kind) = match answer {
+        Ok(head) => (head, None, UnreadKind::default()),
+        Err(e @ ForgeError::Unreadable { .. }) => {
+            (None, Some(e.to_string()), UnreadKind::Unavailable)
+        }
+        Err(e) if e.refuses_the_repository() => (None, Some(e.to_string()), UnreadKind::Refused),
         Err(e) => return Err(e),
     };
     Ok(ObservedHead {
@@ -186,6 +189,7 @@ pub async fn read_head(
         branch: snapshot.default_branch,
         head,
         unread,
+        unread_kind,
         read_at: Some(chrono::Utc::now()),
     })
 }
@@ -272,9 +276,27 @@ mod tests {
             "{:?}",
             head.unread
         );
+        assert_eq!(head.unread_kind, UnreadKind::Refused);
         assert!(read_head(&fake, listed("5", "e").snapshot).await.is_err());
         let read = read_head(&fake, listed("6", "f").snapshot).await.unwrap();
         assert!(read.head.is_some() && read.unread.is_none());
+    }
+
+    /// A repository the forge refuses every read of (disabled) is unread too: never an
+    /// observed "no HEAD", which is what an empty repository answers.
+    #[tokio::test]
+    async fn a_disabled_repository_is_unread_not_empty() {
+        let fake = Fake::new(HashMap::new()).unreadable("7");
+        let head = read_head(&fake, listed("7", "g").snapshot).await.unwrap();
+        assert_eq!(head.head, None);
+        assert!(
+            head.unread
+                .as_deref()
+                .is_some_and(|r| r.contains("disabled")),
+            "{:?}",
+            head.unread
+        );
+        assert_eq!(head.unread_kind, UnreadKind::Unavailable);
     }
 
     /// A transient failure stays retryable, for Temporal to retry; a refusal does not.

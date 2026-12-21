@@ -128,6 +128,8 @@ impl Store {
                                      then null else repositories.head_sha end,
                      head_observed_at = case when repositories.default_branch is distinct from excluded.default_branch
                                              then null else repositories.head_observed_at end,
+                     head_read_at = case when repositories.default_branch is distinct from excluded.default_branch
+                                         then null else repositories.head_read_at end,
                      default_branch = excluded.default_branch, archived = excluded.archived,
                      topics = excluded.topics, empty = excluded.empty,
                      web_url = excluded.web_url, locator = excluded.locator,
@@ -357,13 +359,15 @@ impl Store {
             if let Some(reason) = &h.unread {
                 let reason: String = reason.chars().take(1000).collect();
                 unread += sqlx::query(
-                    "insert into head_refresh_unread (organization_id, head_refresh_id, repository_id, reason)
-                     select organization_id, id, $2, $3 from head_refreshes where id = $1
+                    "insert into head_refresh_unread
+                         (organization_id, head_refresh_id, repository_id, reason, kind)
+                     select organization_id, id, $2, $3, $4 from head_refreshes where id = $1
                      on conflict do nothing",
                 )
                 .bind(refresh_id)
                 .bind(t.id)
                 .bind(&reason)
+                .bind(h.unread_kind.as_str())
                 .execute(&mut *tx)
                 .await?
                 .rows_affected() as i64;
@@ -413,18 +417,24 @@ impl Store {
     /// Closes the refresh as succeeded, unless the forge refused the token some targets and
     /// gave it the HEAD of none: a token every repository refuses (a missing scope) is the
     /// token's problem, not a repository's, and fails the refresh, saying so. An empty
-    /// repository is answered without asking the forge, so it does not count as read.
+    /// repository is answered without asking the forge, so it does not count as read. A
+    /// repository the forge refuses whatever the token (`unavailable`, such as a disabled one)
+    /// says nothing about the token: it leaves the refresh partial, never failed.
     pub async fn finish_refresh(&self, refresh: HeadRefreshId) -> Result<()> {
         let refused: Option<(i64, i64, i64, Option<String>)> = sqlx::query_as(
-            "select h.unread, h.targeted,
+            "select u.refused, h.targeted,
                     (select count(*) from repositories r
                      where r.id = any(h.targets) and r.head_sha is not null
                        and r.head_observed_at >= h.started_at),
-                    (select r.full_name || ': ' || u.reason from head_refresh_unread u
-                     join repositories r on r.id = u.repository_id
-                     where u.head_refresh_id = h.id order by r.full_name limit 1)
+                    u.example
              from head_refreshes h
-             where h.id = $1 and h.status = 'running' and h.unread > 0",
+             cross join lateral (
+                 select count(*) as refused,
+                        min(r.full_name || ': ' || u.reason) as example
+                 from head_refresh_unread u join repositories r on r.id = u.repository_id
+                 where u.head_refresh_id = h.id and u.kind = 'refused'
+             ) u
+             where h.id = $1 and h.status = 'running' and u.refused > 0",
         )
         .bind(refresh.uuid())
         .fetch_optional(&self.pool)

@@ -74,6 +74,14 @@ pub enum ForgeError {
         forge: &'static str,
         message: String,
     },
+    /// The forge holds the repository but will not let it be read, whatever the token: a
+    /// disabled Azure DevOps repository. Like a 403, it is this repository's alone: its HEAD
+    /// is unread, never "none".
+    #[error("{forge}: {message}")]
+    Unreadable {
+        forge: &'static str,
+        message: String,
+    },
     #[error("{0}")]
     Config(String),
     #[error("cancelled")]
@@ -89,9 +97,10 @@ impl ForgeError {
             }
             ForgeError::RateLimitExceeded { .. } | ForgeError::Transport { .. } => true,
             ForgeError::Cancelled => true,
-            ForgeError::Decode { .. } | ForgeError::Protocol { .. } | ForgeError::Config(_) => {
-                false
-            }
+            ForgeError::Decode { .. }
+            | ForgeError::Protocol { .. }
+            | ForgeError::Unreadable { .. }
+            | ForgeError::Config(_) => false,
         }
     }
 
@@ -114,6 +123,12 @@ impl ForgeError {
             ForgeError::Status { class, .. } => Some(*class),
             _ => None,
         }
+    }
+
+    /// The forge will not let this repository be read (a 403, or a repository it refuses
+    /// every read of): reported for it alone, as unread, while the others go on.
+    pub fn refuses_the_repository(&self) -> bool {
+        matches!(self, ForgeError::Unreadable { .. }) || self.class() == Some(Class::Forbidden)
     }
 
     pub fn protocol(forge: &'static str, message: impl Into<String>) -> Self {

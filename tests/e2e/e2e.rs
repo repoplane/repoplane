@@ -5,9 +5,12 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use anyhow::Context;
+
 use forgelab::forge::Settings;
 use repoplane_e2e::{
-    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, workspace_root,
+    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, unreadable_count,
+    workspace_root,
 };
 use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{HeadRefresh, RepositoryStatus};
@@ -200,15 +203,73 @@ async fn baseline(s: &Suite) -> anyhow::Result<()> {
     let with_head = listed.iter().filter(|r| r.head.is_some()).count();
     anyhow::ensure!(with_head == 0, "a reconcile recorded {with_head} HEAD(s)");
     let h = s.stack.refresh_heads(&s.connection, &[]).await?;
+    let want = expected(&s.side)?;
+    // A disabled repository (Azure DevOps) is unread, never observed.
+    let unreadable = unreadable_count(&want);
     anyhow::ensure!(
-        h.targeted == listed.len() as i64 && h.observed == h.targeted,
-        "head refresh targeted {} and observed {} of {} repositories",
+        h.targeted == listed.len() as i64
+            && h.observed == h.targeted - unreadable
+            && h.unread == unreadable,
+        "head refresh targeted {}, observed {} and left {} unread of {} repositories, \
+         {unreadable} of them unreadable",
         h.targeted,
         h.observed,
+        h.unread,
         listed.len()
     );
+    // `status` counts every readable repository as observed, and `repo list --wide` ages their
+    // HEADs.
+    let status: repoplane_proto::api::ConnectionList = s.stack.cli_json(&["status"]).await?;
+    let c = status
+        .items
+        .iter()
+        .find(|c| c.name == s.connection)
+        .context("status lists the connection")?;
+    anyhow::ensure!(
+        (c.repositories, c.heads_observed, c.heads_never_observed)
+            == (
+                listed.len() as i64,
+                listed.len() as i64 - unreadable,
+                unreadable
+            )
+            && c.oldest_head_read_at.is_some()
+            && c.last_reconciled_at.is_some(),
+        "status after a full refresh of {} repositories: {} active, {} observed, {} never read, \
+         oldest {:?}",
+        listed.len(),
+        c.repositories,
+        c.heads_observed,
+        c.heads_never_observed,
+        c.oldest_head_read_at
+    );
+    let table = s.stack.cli(&["status"]).await?;
+    anyhow::ensure!(
+        table.starts_with("CONNECTION") && table.contains(&s.connection),
+        "status table:\n{table}"
+    );
+    let wide = s
+        .stack
+        .cli(&["repo", "list", "--connection", &s.connection, "--wide"])
+        .await?;
+    let mut lines = wide.lines();
+    let at = lines
+        .next()
+        .and_then(|h| h.find("HEAD AGE"))
+        .context("repo list --wide has a HEAD AGE column")?;
+    let ages: Vec<&str> = lines
+        .map(|l| {
+            l.get(at..)
+                .and_then(|c| c.split_whitespace().next())
+                .unwrap_or("")
+        })
+        .collect();
+    anyhow::ensure!(
+        ages.len() == listed.len()
+            && ages.iter().all(|a| !a.is_empty())
+            && ages.iter().filter(|a| **a == "never").count() as i64 == unreadable,
+        "repo list --wide after a full refresh:\n{wide}"
+    );
     record_histories(s, &r.id.to_string(), &h.id.to_string()).await?;
-    let want = expected(&s.side)?;
     let repos = s.stack.repos(&s.connection, false).await?;
     let (diffs, extras) = compare(&want, &repos);
     eprintln!(
@@ -824,12 +885,11 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
         r.status.as_str(),
         r.error
     );
-    let (diffs, _) = compare(
-        &expected(&s.side)?,
-        &s.stack.repos(&s.connection, false).await?,
-    );
+    let want = expected(&s.side)?;
+    let (diffs, _) = compare(&want, &s.stack.repos(&s.connection, false).await?);
     anyhow::ensure!(diffs.is_empty(), "{}", diffs.join("\n"));
     let active = s.stack.repos(&s.connection, false).await?.len() as i64;
+    let unreadable = unreadable_count(&want);
     let h = r
         .head_refresh
         .ok_or_else(|| anyhow::anyhow!("the sync has no head refresh"))?;
@@ -840,11 +900,16 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
         r.reconcile.discovered
     );
     anyhow::ensure!(
-        h.status.as_str() == "succeeded" && h.targeted == active && h.observed == active,
-        "head refresh {}: targeted {}, observed {}, want {active}",
+        h.status.as_str() == "succeeded"
+            && h.targeted == active
+            && h.observed == active - unreadable
+            && h.unread == unreadable,
+        "head refresh {}: targeted {}, observed {}, unread {}; want {active}, {unreadable} of \
+         them unreadable",
         h.status.as_str(),
         h.targeted,
-        h.observed
+        h.observed,
+        h.unread
     );
     if s.side.sandbox == "local"
         && std::env::var("REPOPLANE_RECORD_HISTORIES").as_deref() == Ok("1")
@@ -1517,8 +1582,18 @@ async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Archiving on the forge (disabling, on Azure DevOps) shows up after the next reconcile.
+/// Archiving on the forge (disabling, on Azure DevOps) shows up after the next reconcile. A
+/// disabled repository refuses every read: the refresh reports it unread and keeps the HEAD it
+/// had, with its age, rather than recording "no HEAD" as for an empty repository.
 async fn archived(s: &Suite) -> anyhow::Result<()> {
+    let name = s.side.full_name("scaffold");
+    let find = |repos: Vec<repoplane_proto::api::Repository>| {
+        repos
+            .into_iter()
+            .find(|r| r.full_name == name)
+            .ok_or_else(|| anyhow::anyhow!("{name} missing"))
+    };
+    let before = find(s.stack.repos(&s.connection, false).await?)?;
     let env = s.side.env("shapes")?;
     env.forge
         .update_settings(
@@ -1531,21 +1606,60 @@ async fn archived(s: &Suite) -> anyhow::Result<()> {
         .await?;
     let r = s.stack.reconcile(&s.connection).await?;
     anyhow::ensure!(r.recorded == 1, "recorded {}, want 1", r.recorded);
-    s.stack.refresh_heads(&s.connection, &[]).await?;
-    let repos = s.stack.repos(&s.connection, false).await?;
-    let name = s.side.full_name("scaffold");
-    let a = repos
-        .iter()
-        .find(|r| r.full_name == name)
-        .ok_or_else(|| anyhow::anyhow!("{name} missing"))?;
+    let h = s.stack.refresh_heads(&s.connection, &[]).await?;
+    let a = find(s.stack.repos(&s.connection, false).await?)?;
     anyhow::ensure!(a.archived, "{name} not archived");
     if s.side.forge == ForgeKind::Azuredevops {
         anyhow::ensure!(
-            a.head.is_none(),
-            "a disabled repository's HEAD cannot be read, got {:?}",
-            a.head
+            h.unread_repositories.iter().any(|u| u.full_name == name),
+            "a disabled repository's HEAD cannot be read: unread {:?}",
+            h.unread_repositories
+        );
+        anyhow::ensure!(
+            (a.head.as_deref(), a.head_read_at) == (before.head.as_deref(), before.head_read_at),
+            "a disabled repository keeps the HEAD it had: {:?} read at {:?}, was {:?} read at {:?}",
+            a.head,
+            a.head_read_at,
+            before.head,
+            before.head_read_at
         );
     }
+    // Only the archived ones: on Azure DevOps every target is disabled, which says nothing
+    // about the token. The refresh succeeds, partial: exit 0, and 1 with --require-complete.
+    let only = s
+        .stack
+        .refresh_heads(&s.connection, &["--archived", "true"])
+        .await?;
+    let readable = s.side.forge != ForgeKind::Azuredevops;
+    anyhow::ensure!(
+        only.targeted >= 2
+            && if readable {
+                only.observed == only.targeted && only.unread == 0
+            } else {
+                only.observed == 0 && only.unread == only.targeted
+            },
+        "a refresh of the archived repositories: targeted {}, observed {}, unread {}",
+        only.targeted,
+        only.observed,
+        only.unread
+    );
+    let (code, _, _) = s
+        .stack
+        .cli_exit::<Report<HeadRefresh>>(&[
+            "repo",
+            "refresh-heads",
+            "--connection",
+            &s.connection,
+            "--archived",
+            "true",
+            "--wait",
+            "--require-complete",
+        ])
+        .await?;
+    anyhow::ensure!(
+        code == Some(if readable { 0 } else { 1 }),
+        "--require-complete on the archived repositories exited {code:?}"
+    );
     Ok(())
 }
 

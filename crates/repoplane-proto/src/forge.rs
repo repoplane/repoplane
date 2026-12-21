@@ -99,6 +99,7 @@ pub struct Caps {
 pub enum Archived {
     /// A read-only repository that still answers reads.
     Archived,
-    /// Azure DevOps' `isDisabled`: the repository refuses reads too, so its HEAD is unknown.
+    /// Azure DevOps' `isDisabled`: the repository refuses reads too, so a refresh reports its
+    /// HEAD unread and keeps the one it had.
     Disabled,
 }

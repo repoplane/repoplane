@@ -9,7 +9,7 @@ use repoplane_proto::api::{
     AuthMode, Connection, CreateConnection, RepositoryStatus, RunStatus, Selector, Unselected,
 };
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
-use repoplane_proto::inventory::{ObservedHead, RepoSnapshot};
+use repoplane_proto::inventory::{ObservedHead, RepoSnapshot, UnreadKind};
 use repoplane_store::{RepoFilter, Store};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -35,6 +35,9 @@ async fn runs() {
     a_head_read_before_the_recorded_one_is_dropped(&store).await;
     a_selector_chooses_and_counts_what_it_cannot_say(&store).await;
     a_refresh_keeps_the_coverage_of_its_own_selection(&store).await;
+    a_connection_counts_the_heads_of_its_active_repositories(&store).await;
+    a_repository_unavailable_to_every_token_leaves_a_refresh_partial(&store).await;
+    disabled_repositories_recorded_as_empty_were_never_read(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -101,6 +104,7 @@ fn head(id: &str, branch: &str, sha: char) -> ObservedHead {
         branch: Some(branch.into()),
         head: Some(sha.to_string().repeat(40)),
         unread: None,
+        unread_kind: UnreadKind::default(),
         read_at: None,
     }
 }
@@ -110,7 +114,18 @@ fn unread(id: &str, branch: &str) -> ObservedHead {
         branch: Some(branch.into()),
         head: None,
         unread: Some("git ls-remote: 403 You are not allowed to download code".into()),
+        unread_kind: UnreadKind::Refused,
         read_at: None,
+    }
+}
+/// A repository the forge refuses every read of, whatever the token: a disabled one.
+fn unavailable(id: &str, branch: &str) -> ObservedHead {
+    ObservedHead {
+        unread: Some(format!(
+            "org/{id} is disabled: Azure DevOps refuses every read"
+        )),
+        unread_kind: UnreadKind::Unavailable,
+        ..unread(id, branch)
     }
 }
 /// A HEAD as the worker read it at `secs` seconds past an arbitrary start.
@@ -671,5 +686,273 @@ async fn a_refresh_keeps_the_coverage_of_its_own_selection(store: &Store) {
     assert_eq!(
         (nothing.status, nothing.targeted, nothing.unselected),
         (RunStatus::Succeeded, 0, Some(0))
+    );
+}
+
+/// `status` reads these counts. A HEAD counts as observed while it holds for the current default
+/// branch: an empty repository's "no HEAD" counts, an unread one or a branch change does not,
+/// and a repository no longer listed counts nowhere. Its age is the worker's read time, not
+/// the time it was recorded, falling back to that for a HEAD recorded without one.
+async fn a_connection_counts_the_heads_of_its_active_repositories(store: &Store) {
+    let at = |secs: i64| Some(chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(secs));
+    let counts = |c: &Connection| (c.repositories, c.heads_observed, c.heads_never_observed);
+    let c = connection(store, "q-status").await;
+    assert_eq!(counts(&c), (0, 0, 0));
+    assert_eq!(c.oldest_head_read_at, None, "an empty connection");
+
+    let all = ["a", "b", "c", "d", "e", "empty", "legacy"].map(|id| repo(id, "main", &[]));
+    reconcile(store, &c, &all).await;
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (7, 0, 7));
+    assert_eq!(c.oldest_head_read_at, None);
+
+    // Read at different times and recorded together, later: `d` was read first but will no
+    // longer be listed; `e` is refused; `legacy` comes from a worker that did not say when.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    let no_head = ObservedHead {
+        head: None,
+        ..head_at("empty", "main", '0', 4000)
+    };
+    store
+        .record_heads(
+            r,
+            &[
+                head_at("a", "main", '1', 1000),
+                head_at("b", "main", '2', 3000),
+                head_at("c", "main", '3', 5000),
+                head_at("d", "main", '4', 500),
+                unread("e", "main"),
+                no_head,
+                head("legacy", "main", '5'),
+            ],
+        )
+        .await
+        .unwrap();
+    let repos = store
+        .repositories(&RepoFilter {
+            connection: Some(c.id),
+            limit: 100,
+            ..RepoFilter::default()
+        })
+        .await
+        .unwrap()
+        .items;
+    let of = |id: &str| repos.iter().find(|r| r.external_id == id).unwrap();
+    assert_eq!(
+        of("a").head_read_at,
+        at(1000),
+        "the read's time, not the record's"
+    );
+    assert!(of("a").head_observed_at.unwrap() > at(1000).unwrap());
+    assert_eq!(of("legacy").head_read_at, of("legacy").head_observed_at);
+    assert_eq!(of("e").head_read_at, None);
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (7, 6, 1));
+    assert_eq!(c.oldest_head_read_at, at(500));
+
+    // `d` is no longer listed: its read no longer counts, and the oldest is `a`'s.
+    let listed = |branch_of_a: &str| {
+        [
+            repo("a", branch_of_a, &[]),
+            repo("b", "main", &[]),
+            repo("c", "main", &[]),
+            repo("e", "main", &[]),
+            repo("empty", "main", &[]),
+            repo("legacy", "main", &[]),
+        ]
+    };
+    reconcile(store, &c, &listed("main")).await;
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 5, 1));
+    assert_eq!(c.oldest_head_read_at, at(1000));
+
+    // A refresh that cannot read `b` keeps its HEAD, and its age.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store.record_heads(r, &[unread("b", "main")]).await.unwrap();
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 5, 1));
+    assert_eq!(c.oldest_head_read_at, at(1000));
+
+    // `a` changes its default branch: its HEAD and its age no longer hold, `b`'s is the oldest.
+    reconcile(store, &c, &listed("develop")).await;
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 4, 2));
+    assert_eq!(c.oldest_head_read_at, at(3000));
+
+    // Read again on its new branch, `a` counts again, with its new age.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(r, &[head_at("a", "develop", '6', 6000)])
+        .await
+        .unwrap();
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(counts(&c), (6, 5, 1));
+    assert_eq!(c.oldest_head_read_at, at(3000));
+    assert_eq!(
+        store
+            .connections()
+            .await
+            .unwrap()
+            .iter()
+            .find(|x| x.id == c.id),
+        Some(&c),
+        "the list counts as the single connection does"
+    );
+}
+
+/// A repository the forge refuses whatever the token (a disabled one) is unread, like one that
+/// refuses this token, but says nothing about the token: a refresh of only such repositories,
+/// or of those and empty ones, succeeds, partial. A refusal of the token among them still fails
+/// a refresh that read nothing.
+async fn a_repository_unavailable_to_every_token_leaves_a_refresh_partial(store: &Store) {
+    let c = connection(store, "q-unavailable").await;
+    let empty = |id: &str| RepoSnapshot {
+        empty: true,
+        ..repo(id, "main", &[])
+    };
+    reconcile(
+        store,
+        &c,
+        &[
+            repo("off-a", "main", &[]),
+            repo("off-b", "main", &[]),
+            empty("blank"),
+            repo("locked", "main", &[]),
+        ],
+    )
+    .await;
+    // Every target disabled.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(
+            r,
+            &[unavailable("off-a", "main"), unavailable("off-b", "main")],
+        )
+        .await
+        .unwrap();
+    store.finish_refresh(r).await.unwrap();
+    let run = store.head_refresh(r).await.unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!((run.observed, run.unread), (0, 2));
+    assert!(
+        run.unread_repositories
+            .iter()
+            .all(|u| u.reason.contains("disabled")),
+        "{:?}",
+        run.unread_repositories
+    );
+
+    // Disabled and empty.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    let no_head = ObservedHead {
+        head: None,
+        ..head("blank", "main", '0')
+    };
+    store
+        .record_heads(r, &[unavailable("off-a", "main"), no_head])
+        .await
+        .unwrap();
+    store.finish_refresh(r).await.unwrap();
+    let run = store.head_refresh(r).await.unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!((run.observed, run.unread), (1, 1));
+
+    // Disabled and refused, nothing read: the token is refused, the refresh fails.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(r, &[unavailable("off-a", "main"), unread("locked", "main")])
+        .await
+        .unwrap();
+    let e = store.finish_refresh(r).await.unwrap_err().to_string();
+    assert!(e.contains("1 repositories refused"), "{e}");
+    assert!(e.contains("org/locked: git ls-remote: 403"), "{e}");
+
+    // Disabled and read: partial, succeeded.
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(
+            r,
+            &[unavailable("off-b", "main"), head("locked", "main", '1')],
+        )
+        .await
+        .unwrap();
+    store.finish_refresh(r).await.unwrap();
+    let run = store.head_refresh(r).await.unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!((run.observed, run.unread), (1, 1));
+}
+
+/// Migration 0009: workers before it recorded a disabled Azure DevOps repository as read with
+/// no HEAD. Those observations go; a disabled repository read before it was disabled, an empty
+/// one, and any other forge's, keep theirs.
+async fn disabled_repositories_recorded_as_empty_were_never_read(store: &Store) {
+    let migration = include_str!("../migrations/0009_unread_kind.sql");
+    let fix = &migration[migration.find("update repositories").unwrap()..];
+    let ado = connection_of(store, "q-legacy-ado", ForgeKind::Azuredevops).await;
+    let other = connection(store, "q-legacy-other").await;
+    let disabled = |id: &str| RepoSnapshot {
+        archived: true,
+        ..repo(id, "main", &[])
+    };
+    let disabled_empty = RepoSnapshot {
+        empty: true,
+        ..disabled("off-empty")
+    };
+    reconcile(
+        store,
+        &ado,
+        &[
+            disabled("off-never"),
+            disabled("off-read"),
+            disabled_empty.clone(),
+            repo("on", "main", &[]),
+        ],
+    )
+    .await;
+    reconcile(store, &other, &[disabled("archived")]).await;
+    // As the old workers left them.
+    sqlx::query(
+        "update repositories set head_sha = case when external_id = 'off-read'
+                                              then repeat('1', 40) end,
+                                head_observed_at = now(), head_read_at = now()
+         where connection_id = any($1)",
+    )
+    .bind(vec![ado.id.uuid(), other.id.uuid()])
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::raw_sql(fix).execute(store.pool()).await.unwrap();
+
+    let observed = |rows: Vec<repoplane_proto::api::Repository>| {
+        let mut v: Vec<_> = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.external_id,
+                    r.head_observed_at.is_some(),
+                    r.head_read_at.is_some(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let list = |c: ConnectionId| RepoFilter {
+        connection: Some(c),
+        limit: 100,
+        ..RepoFilter::default()
+    };
+    assert_eq!(
+        observed(store.repositories(&list(ado.id)).await.unwrap().items),
+        [
+            ("off-empty".to_string(), true, true),
+            ("off-never".to_string(), false, false),
+            ("off-read".to_string(), true, true),
+            ("on".to_string(), true, true),
+        ]
+    );
+    assert_eq!(
+        observed(store.repositories(&list(other.id)).await.unwrap().items),
+        [("archived".to_string(), true, true)]
     );
 }

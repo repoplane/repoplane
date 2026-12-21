@@ -371,6 +371,9 @@ mod tests {
             created_at: Utc::now(),
             repositories: 0,
             last_reconciled_at: Some(Utc::now()),
+            heads_observed: 0,
+            heads_never_observed: 0,
+            oldest_head_read_at: None,
             check: None,
         }
     }
@@ -387,6 +390,7 @@ mod tests {
             topics: Some(vec!["node".into()]),
             head: None,
             head_observed_at: None,
+            head_read_at: None,
             empty: false,
             web_url: None,
             status: RepositoryStatus::Active,
