@@ -48,9 +48,13 @@ acme-services/billing-api     main     false      22d00302   node service sonar
 acme-services/ledger-worker   main     false      1833865b   node service
 acme-services/node-gateway    main     false      568a26e9   gateway node service
 
-$ repoplane repo list --name 'ledger-*'
-REPOSITORY                    BRANCH   ARCHIVED   HEAD       TOPICS
-acme-services/ledger-worker   main     false      1833865b   node service
+$ repoplane repo list --name 'ledger-*' --wide
+REPOSITORY                    BRANCH   ARCHIVED   HEAD       HEAD AGE   TOPICS
+acme-services/ledger-worker   main     false      1833865b   4m         node service
+
+$ repoplane status
+CONNECTION   FORGE     INVENTORY   REPOSITORIES   HEADS   NEVER READ   OLDEST HEAD
+lab          forgejo   5m          6              6       0            4m
 ```
 
 `connection sync` is the everyday command: a reconcile, then a head refresh of every repository
@@ -64,7 +68,15 @@ it left active, as one run. Each step is also a command of its own:
 - **`repo refresh-heads`** reads *what each repository's default branch points at*, for a
   connection's repositories or only those a selector selects. A scan of the `node` repositories
   reads their HEADs, not the organisation's. *Changed* counts HEADs that moved. `repo list`
-  shows the last HEAD observed, or `—` until one has been.
+  shows the last HEAD observed, or `—` until one has been; `--wide` adds how long ago it was
+  observed (`never` until it has been).
+
+**`status`** says how fresh each connection is, and starts nothing: how long ago its inventory
+was reconciled, its active repositories, how many have a HEAD observed on their current default
+branch (an empty repository counts: its HEAD is none), how many were never read (or not since
+their default branch changed) and how old the oldest observed HEAD is. `-o json` gives the
+connections with the same counts (`heads_observed`, `heads_never_observed`,
+`oldest_head_observed_at`).
 
 **Selectors** choose repositories from the inventory, for `repo list` and `repo refresh-heads`
 (and later for check rules): `--topic node` (repeat for any of several), `--name '*-starter'`
@@ -155,6 +167,7 @@ target/debug/repoplane connection add forgejo --name lab --org <your-org> \
 target/debug/repoplane connection reconcile lab --wait
 target/debug/repoplane repo refresh-heads --connection lab --wait
 target/debug/repoplane repo list
+target/debug/repoplane status
 ```
 
 Each run is visible in the Temporal UI at <http://localhost:8233>, its workflow id being the run's

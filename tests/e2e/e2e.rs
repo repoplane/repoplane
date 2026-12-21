@@ -5,6 +5,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use anyhow::Context;
+
 use forgelab::forge::Settings;
 use repoplane_e2e::{
     ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, workspace_root,
@@ -206,6 +208,51 @@ async fn baseline(s: &Suite) -> anyhow::Result<()> {
         h.targeted,
         h.observed,
         listed.len()
+    );
+    // `status` counts every active repository as observed, and `repo list --wide` ages each HEAD.
+    let status: repoplane_proto::api::ConnectionList = s.stack.cli_json(&["status"]).await?;
+    let c = status
+        .items
+        .iter()
+        .find(|c| c.name == s.connection)
+        .context("status lists the connection")?;
+    anyhow::ensure!(
+        (c.repositories, c.heads_observed, c.heads_never_observed)
+            == (listed.len() as i64, listed.len() as i64, 0)
+            && c.oldest_head_observed_at.is_some()
+            && c.last_reconciled_at.is_some(),
+        "status after a full refresh of {} repositories: {} active, {} observed, {} never read, \
+         oldest {:?}",
+        listed.len(),
+        c.repositories,
+        c.heads_observed,
+        c.heads_never_observed,
+        c.oldest_head_observed_at
+    );
+    let table = s.stack.cli(&["status"]).await?;
+    anyhow::ensure!(
+        table.starts_with("CONNECTION") && table.contains(&s.connection),
+        "status table:\n{table}"
+    );
+    let wide = s
+        .stack
+        .cli(&["repo", "list", "--connection", &s.connection, "--wide"])
+        .await?;
+    let mut lines = wide.lines();
+    let at = lines
+        .next()
+        .and_then(|h| h.find("HEAD AGE"))
+        .context("repo list --wide has a HEAD AGE column")?;
+    let ages: Vec<&str> = lines
+        .map(|l| {
+            l.get(at..)
+                .and_then(|c| c.split_whitespace().next())
+                .unwrap_or("")
+        })
+        .collect();
+    anyhow::ensure!(
+        ages.len() == listed.len() && ages.iter().all(|a| *a != "never" && !a.is_empty()),
+        "repo list --wide after a full refresh:\n{wide}"
     );
     record_histories(s, &r.id.to_string(), &h.id.to_string()).await?;
     let want = expected(&s.side)?;

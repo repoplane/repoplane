@@ -35,6 +35,7 @@ async fn runs() {
     a_head_read_before_the_recorded_one_is_dropped(&store).await;
     a_selector_chooses_and_counts_what_it_cannot_say(&store).await;
     a_refresh_keeps_the_coverage_of_its_own_selection(&store).await;
+    a_connection_counts_the_heads_of_its_active_repositories(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -671,5 +672,85 @@ async fn a_refresh_keeps_the_coverage_of_its_own_selection(store: &Store) {
     assert_eq!(
         (nothing.status, nothing.targeted, nothing.unselected),
         (RunStatus::Succeeded, 0, Some(0))
+    );
+}
+
+/// `status` reads these counts. A HEAD counts as observed while it holds for the current default
+/// branch: an empty repository's "no HEAD" counts, a refused read or a branch change does not,
+/// and a repository no longer listed counts nowhere.
+async fn a_connection_counts_the_heads_of_its_active_repositories(store: &Store) {
+    let c = connection(store, "q-status").await;
+    assert_eq!(
+        (c.repositories, c.heads_observed, c.heads_never_observed),
+        (0, 0, 0)
+    );
+    assert_eq!(c.oldest_head_observed_at, None);
+
+    let all = [
+        repo("read", "main", &[]),
+        repo("empty", "main", &[]),
+        repo("moved", "main", &[]),
+        repo("refused", "main", &[]),
+        repo("gone", "main", &[]),
+    ];
+    reconcile(store, &c, &all).await;
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(
+        (c.repositories, c.heads_observed, c.heads_never_observed),
+        (5, 0, 5)
+    );
+    assert_eq!(c.oldest_head_observed_at, None);
+
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    let no_head = ObservedHead {
+        head: None,
+        ..head("empty", "main", '0')
+    };
+    store
+        .record_heads(
+            r,
+            &[
+                head("read", "main", '1'),
+                no_head,
+                head("moved", "main", '2'),
+                unread("refused", "main"),
+                head("gone", "main", '3'),
+            ],
+        )
+        .await
+        .unwrap();
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(
+        (c.repositories, c.heads_observed, c.heads_never_observed),
+        (5, 4, 1)
+    );
+    let oldest = c.oldest_head_observed_at.expect("an observed HEAD");
+
+    // `moved` changes its default branch and `gone` is no longer listed.
+    reconcile(
+        store,
+        &c,
+        &[
+            repo("read", "main", &[]),
+            repo("empty", "main", &[]),
+            repo("moved", "develop", &[]),
+            repo("refused", "main", &[]),
+        ],
+    )
+    .await;
+    let c = store.connection("q-status").await.unwrap();
+    assert_eq!(
+        (c.repositories, c.heads_observed, c.heads_never_observed),
+        (4, 2, 2)
+    );
+    assert_eq!(c.oldest_head_observed_at, Some(oldest));
+    assert_eq!(
+        store
+            .connections()
+            .await
+            .unwrap()
+            .iter()
+            .find(|x| x.id == c.id),
+        Some(&c)
     );
 }

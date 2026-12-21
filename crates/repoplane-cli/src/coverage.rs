@@ -371,6 +371,9 @@ mod tests {
             created_at: Utc::now(),
             repositories: 0,
             last_reconciled_at: Some(Utc::now()),
+            heads_observed: 0,
+            heads_never_observed: 0,
+            oldest_head_observed_at: None,
             check: None,
         }
     }

@@ -1,6 +1,7 @@
 //! What the CLI prints. Tables are padded to their widest cell plus three spaces; absent values
 //! print as `—`, which is never confused with an empty string or a zero.
 
+use chrono::{DateTime, Utc};
 use repoplane_proto::api::{Connection, HeadRefresh, Reconcile, Repository, Sync};
 
 const ABSENT: &str = "—";
@@ -33,11 +34,12 @@ pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
     out.join("\n") + "\n"
 }
 
-pub fn repositories(items: &[Repository]) -> String {
+/// `wide` adds HEAD AGE: how long ago the HEAD was observed, measured from `now`.
+pub fn repositories(items: &[Repository], wide: Option<DateTime<Utc>>) -> String {
     let rows: Vec<Vec<String>> = items
         .iter()
         .map(|r| {
-            vec![
+            let mut row = vec![
                 r.full_name.clone(),
                 r.default_branch.clone().unwrap_or_else(|| ABSENT.into()),
                 r.archived.to_string(),
@@ -54,11 +56,76 @@ pub fn repositories(items: &[Repository]) -> String {
                     Some(_) => String::new(),
                     None => ABSENT.into(),
                 },
+            ];
+            if let Some(now) = wide {
+                row.insert(4, age(r.head_observed_at, now));
+            }
+            row
+        })
+        .collect();
+    let header: &[&str] = if wide.is_some() {
+        &[
+            "REPOSITORY",
+            "BRANCH",
+            "ARCHIVED",
+            "HEAD",
+            "HEAD AGE",
+            "TOPICS",
+        ]
+    } else {
+        &["REPOSITORY", "BRANCH", "ARCHIVED", "HEAD", "TOPICS"]
+    };
+    table(header, &rows)
+}
+
+/// How long ago, in its largest whole unit: `45s`, `12m`, `3h`, `9d`; `never` when it never
+/// happened. A time ahead of `now` (clock skew) reads `0s`.
+pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let Some(at) = at else {
+        return "never".into();
+    };
+    let s = (now - at).num_seconds().max(0);
+    match s {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// One row per connection: how old its inventory is, and how much of it has a HEAD.
+///
+/// ```text
+/// CONNECTION   FORGE    INVENTORY   REPOSITORIES   HEADS   NEVER READ   OLDEST HEAD
+/// lab          github   5m          12             10      2            3h
+/// ```
+pub fn status(items: &[Connection], now: DateTime<Utc>) -> String {
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|c| {
+            vec![
+                c.name.clone(),
+                c.forge.to_string(),
+                age(c.last_reconciled_at, now),
+                c.repositories.to_string(),
+                c.heads_observed.to_string(),
+                c.heads_never_observed.to_string(),
+                c.oldest_head_observed_at
+                    .map(|t| age(Some(t), now))
+                    .unwrap_or_else(|| ABSENT.into()),
             ]
         })
         .collect();
     table(
-        &["REPOSITORY", "BRANCH", "ARCHIVED", "HEAD", "TOPICS"],
+        &[
+            "CONNECTION",
+            "FORGE",
+            "INVENTORY",
+            "REPOSITORIES",
+            "HEADS",
+            "NEVER READ",
+            "OLDEST HEAD",
+        ],
         &rows,
     )
 }
@@ -108,6 +175,14 @@ pub fn connection(c: &Connection) -> String {
             c.last_reconciled_at
                 .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
                 .unwrap_or_else(|| "never".into()),
+        ),
+        ("HEADs observed", c.heads_observed.to_string()),
+        ("HEADs never read", c.heads_never_observed.to_string()),
+        (
+            "Oldest HEAD",
+            c.oldest_head_observed_at
+                .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
+                .unwrap_or_else(|| ABSENT.into()),
         ),
     ];
     let mut out = String::new();
@@ -333,23 +408,26 @@ mod tests {
 
     #[test]
     fn repo_list_matches_the_spec() {
-        let out = repositories(&[
-            repo(
-                "acme-services/billing-api",
-                "22d003020c1f0000000000000000000000000000",
-                &["sonar", "node", "service"],
-            ),
-            repo(
-                "acme-services/ledger-worker",
-                "1833865b00000000000000000000000000000000",
-                &["node", "service"],
-            ),
-            repo(
-                "acme-services/node-gateway",
-                "568a26e900000000000000000000000000000000",
-                &["service", "gateway", "node"],
-            ),
-        ]);
+        let out = repositories(
+            &[
+                repo(
+                    "acme-services/billing-api",
+                    "22d003020c1f0000000000000000000000000000",
+                    &["sonar", "node", "service"],
+                ),
+                repo(
+                    "acme-services/ledger-worker",
+                    "1833865b00000000000000000000000000000000",
+                    &["node", "service"],
+                ),
+                repo(
+                    "acme-services/node-gateway",
+                    "568a26e900000000000000000000000000000000",
+                    &["service", "gateway", "node"],
+                ),
+            ],
+            None,
+        );
         assert_eq!(
             out,
             "REPOSITORY                    BRANCH   ARCHIVED   HEAD       TOPICS\n\
@@ -391,8 +469,79 @@ mod tests {
         let mut r = repo("o/empty", "x", &[]);
         r.head = None;
         r.topics = None;
-        let out = repositories(&[r]);
+        let out = repositories(&[r], None);
         assert!(out.lines().nth(1).unwrap().contains("—"), "{out}");
+    }
+
+    #[test]
+    fn ages_in_their_largest_whole_unit() {
+        let now = Utc::now();
+        let ago = |s: i64| age(Some(now - chrono::Duration::seconds(s)), now);
+        assert_eq!(ago(0), "0s");
+        assert_eq!(ago(59), "59s");
+        assert_eq!(ago(60), "1m");
+        assert_eq!(ago(3599), "59m");
+        assert_eq!(ago(3600), "1h");
+        assert_eq!(ago(86_399), "23h");
+        assert_eq!(ago(86_400 * 9), "9d");
+        assert_eq!(ago(-30), "0s");
+        assert_eq!(age(None, now), "never");
+    }
+
+    #[test]
+    fn wide_lists_head_age() {
+        let now = Utc::now();
+        let mut read = repo("o/read", "22d003020c1f", &["node"]);
+        read.head_observed_at = Some(now - chrono::Duration::hours(3));
+        let mut empty = repo("o/empty", "x", &[]);
+        empty.head = None;
+        empty.empty = true;
+        empty.head_observed_at = Some(now - chrono::Duration::minutes(5));
+        let never = repo("o/never", "x", &[]);
+        let mut never = never;
+        never.head = None;
+        assert_eq!(
+            repositories(&[read, empty, never], Some(now)),
+            "REPOSITORY   BRANCH   ARCHIVED   HEAD       HEAD AGE   TOPICS\n\
+             o/read       main     false      22d00302   3h         node\n\
+             o/empty      main     false      —          5m\n\
+             o/never      main     false      —          never\n"
+        );
+    }
+
+    #[test]
+    fn status_shows_ages_and_head_counts() {
+        let now = Utc::now();
+        let conn = |name: &str, reconciled: Option<i64>, oldest: Option<i64>, observed, never| {
+            Connection {
+                id: ConnectionId::new(),
+                name: name.into(),
+                forge: repoplane_proto::forge::ForgeKind::Github,
+                org: "acme".into(),
+                base_url: String::new(),
+                auth: repoplane_proto::api::AuthMode::Token,
+                queue: "q".into(),
+                created_at: now,
+                repositories: observed + never,
+                last_reconciled_at: reconciled.map(|m| now - chrono::Duration::minutes(m)),
+                heads_observed: observed,
+                heads_never_observed: never,
+                oldest_head_observed_at: oldest.map(|h| now - chrono::Duration::hours(h)),
+                check: None,
+            }
+        };
+        assert_eq!(
+            status(
+                &[
+                    conn("lab", Some(5), Some(3), 10, 2),
+                    conn("new", None, None, 0, 0)
+                ],
+                now
+            ),
+            "CONNECTION   FORGE    INVENTORY   REPOSITORIES   HEADS   NEVER READ   OLDEST HEAD\n\
+             lab          github   5m          12             10      2            3h\n\
+             new          github   never       0              0       0            —\n"
+        );
     }
 
     /// The sync the README shows: everything read.

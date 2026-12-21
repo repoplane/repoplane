@@ -308,15 +308,27 @@ pub fn normalize_base_url(forge: ForgeKind, given: Option<&str>) -> Result<Strin
 
 const CONNECTION_SELECT: &str = "
     select c.id, c.name, c.forge, c.org, c.base_url, c.auth, c.queue, c.created_at,
-           c.last_reconciled_at,
-           (select count(*) from repositories r where r.connection_id = c.id and r.status = 'active') as repositories
-    from connections c where c.organization_id = $1";
+           c.last_reconciled_at, a.repositories, a.heads_observed, a.oldest_head_observed_at
+    from connections c
+    cross join lateral (
+        select count(*) as repositories,
+               count(r.head_observed_at) as heads_observed,
+               min(r.head_observed_at) as oldest_head_observed_at
+        from repositories r where r.connection_id = c.id and r.status = 'active'
+    ) a
+    where c.organization_id = $1";
 
 const CONNECTION_SELECT_ALL: &str = "
     select c.id, c.name, c.forge, c.org, c.base_url, c.auth, c.queue, c.created_at,
-           c.last_reconciled_at,
-           (select count(*) from repositories r where r.connection_id = c.id and r.status = 'active') as repositories
-    from connections c where c.organization_id = $1 order by c.name";
+           c.last_reconciled_at, a.repositories, a.heads_observed, a.oldest_head_observed_at
+    from connections c
+    cross join lateral (
+        select count(*) as repositories,
+               count(r.head_observed_at) as heads_observed,
+               min(r.head_observed_at) as oldest_head_observed_at
+        from repositories r where r.connection_id = c.id and r.status = 'active'
+    ) a
+    where c.organization_id = $1 order by c.name";
 
 #[derive(sqlx::FromRow)]
 struct ConnectionRow {
@@ -330,6 +342,8 @@ struct ConnectionRow {
     created_at: DateTime<Utc>,
     last_reconciled_at: Option<DateTime<Utc>>,
     repositories: i64,
+    heads_observed: i64,
+    oldest_head_observed_at: Option<DateTime<Utc>>,
 }
 
 impl ConnectionRow {
@@ -348,6 +362,9 @@ impl ConnectionRow {
             created_at: self.created_at,
             repositories: self.repositories,
             last_reconciled_at: self.last_reconciled_at,
+            heads_observed: self.heads_observed,
+            heads_never_observed: self.repositories - self.heads_observed,
+            oldest_head_observed_at: self.oldest_head_observed_at,
             check: None,
         })
     }

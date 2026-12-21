@@ -55,6 +55,9 @@ enum Command {
     /// (syn_…). Every command that starts a run prints its id on stderr first.
     #[command(subcommand)]
     Run(RunCmd),
+    /// How fresh each connection is: inventory age, active repositories, HEADs observed,
+    /// HEADs never read and the oldest HEAD's age. Reads only; starts nothing.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -154,6 +157,9 @@ enum RepoCmd {
         /// Include repositories absent from the latest complete listing.
         #[arg(long)]
         include_inaccessible: bool,
+        /// Add HEAD AGE: how long ago each HEAD was observed (`never` when it was not).
+        #[arg(long)]
+        wide: bool,
         /// Exit 1 unless the listing is complete: no repository the selector could not decide,
         /// such as one on a forge without topics. The JSON `summary` says which, per connection.
         #[arg(long)]
@@ -283,6 +289,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await?;
             print(out, render::connection(&c), &c)?;
         }
+        Command::Status => {
+            let l = api.connections().await?;
+            print(out, render::status(&l.items, chrono::Utc::now()), &l)?;
+        }
         Command::Connection(ConnectionCmd::List) => {
             let l = api.connections().await?;
             print(out, render::connections(&l.items), &l)?;
@@ -402,6 +412,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             connection,
             select,
             include_inaccessible,
+            wide,
             require_complete,
         }) => {
             let covered = match &connection {
@@ -427,7 +438,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             let report = coverage::list(&covered, items, coverage::dedupe(unselected));
             warn(&report.warnings);
-            print(out, render::repositories(&report.items), &report)?;
+            let wide = wide.then(chrono::Utc::now);
+            print(out, render::repositories(&report.items, wide), &report)?;
             return Ok(exit(report.exit(false, require_complete)));
         }
     }

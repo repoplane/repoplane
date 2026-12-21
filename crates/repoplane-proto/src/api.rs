@@ -54,8 +54,17 @@ pub struct Connection {
     pub auth: AuthMode,
     pub queue: String,
     pub created_at: DateTime<Utc>,
+    /// Active repositories.
     pub repositories: i64,
     pub last_reconciled_at: Option<DateTime<Utc>>,
+    /// Active repositories with a HEAD observed on their current default branch
+    /// (an empty repository counts: its observed HEAD is none).
+    pub heads_observed: i64,
+    /// Active repositories whose HEAD was never observed, or not since their
+    /// default branch changed.
+    pub heads_never_observed: i64,
+    /// The oldest observation among `heads_observed`; null when there is none.
+    pub oldest_head_observed_at: Option<DateTime<Utc>>,
     /// Only in the answer to adding the connection, unless the check was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<ConnectionCheck>,
