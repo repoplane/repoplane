@@ -58,6 +58,41 @@ enum Command {
     /// How fresh each connection is: inventory age, active repositories, HEADs observed,
     /// HEADs never read and the oldest HEAD's age. Reads only; starts nothing.
     Status,
+    /// Bring a connection up to date, and wait for it.
+    ///
+    /// `sync lab` reconciles: lists the organisation and records what exists, reading no HEAD.
+    /// `sync lab --heads` then reads the HEAD of every repository the reconcile left active, as
+    /// one run (syn_…). `sync lab --heads --topic node` reads only the HEADs the selector
+    /// chooses, once the reconcile has succeeded: two runs (rec_…, then hrf_…).
+    ///
+    /// Each run's id is printed on stderr as it starts. Exits 0 when it succeeded, 1 when it
+    /// failed, and 3 when --timeout ran out first: the run goes on, and `repoplane run wait
+    /// <id>` picks it up.
+    #[command(group(
+        clap::ArgGroup::new("selector")
+            .args(["topic", "name", "archived"])
+            .multiple(true)
+            .requires("heads")
+            .conflicts_with("detach")
+    ))]
+    Sync {
+        /// The connection, by name or id.
+        connection: String,
+        /// Also read the default-branch HEADs: every active repository's, or the selector's.
+        #[arg(long)]
+        heads: bool,
+        /// Only these repositories' HEADs (needs --heads). The inventory is always reconciled
+        /// whole.
+        #[command(flatten)]
+        select: SelectArgs,
+        /// Print the run's id and return without waiting. Not with a selector, whose refresh
+        /// starts only after the reconcile has succeeded.
+        #[arg(long = "async", id = "detach")]
+        detach: bool,
+        /// How long to wait, for every run the command starts.
+        #[arg(long, default_value = "60m", value_parser = parse_duration)]
+        timeout: Duration,
+    },
 }
 
 #[derive(Subcommand)]
@@ -68,27 +103,6 @@ enum ConnectionCmd {
     List,
     /// Show one connection, by name or id.
     Show { connection: String },
-    /// Reconcile, then read the HEAD of every repository it left active: an up-to-date
-    /// inventory, HEADs included, in one run.
-    Sync {
-        connection: String,
-        /// Wait for the sync to finish, and exit non-zero if it fails.
-        #[arg(long)]
-        wait: bool,
-        /// How long --wait waits.
-        #[arg(long, default_value = "60m", value_parser = parse_duration)]
-        timeout: Duration,
-    },
-    /// List the organisation's repositories now and record them.
-    Reconcile {
-        connection: String,
-        /// Wait for the run to finish, and exit non-zero if it fails.
-        #[arg(long)]
-        wait: bool,
-        /// How long --wait waits.
-        #[arg(long, default_value = "30m", value_parser = parse_duration)]
-        timeout: Duration,
-    },
 }
 
 #[derive(Args)]
@@ -301,41 +315,43 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let c = api.connection(&connection).await?;
             print(out, render::connection(&c), &c)?;
         }
-        Command::Connection(ConnectionCmd::Reconcile {
+        Command::Sync {
             connection,
-            wait,
+            heads,
+            select,
+            detach,
             timeout,
-        }) => {
-            let r = api.reconcile(&connection).await?;
-            let id = r.id.to_string();
-            started(&id);
-            let r = if wait {
-                let deadline = Deadline::after(timeout);
-                let ask = |w| api.reconcile_status(&id, w);
-                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
-            } else {
-                r
-            };
-            print(out, render::reconcile(&r), &r)?;
-            return Ok(exit_for(r.status, wait));
-        }
-        Command::Connection(ConnectionCmd::Sync {
-            connection,
-            wait,
-            timeout,
-        }) => {
-            let r = api.sync(&connection).await?;
-            let id = r.id.to_string();
-            started(&id);
-            let r = if wait {
-                let deadline = Deadline::after(timeout);
-                let ask = |w| api.sync_status(&id, w);
-                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
-            } else {
-                r
-            };
-            print(out, render::sync(&r), &r)?;
-            return Ok(exit_for(r.status, wait));
+        } => {
+            let wait = !detach;
+            let deadline = Deadline::after(timeout);
+            let select = Selector::from(select);
+            if !heads {
+                let r = api.reconcile(&connection).await?;
+                let id = r.id.to_string();
+                started(&id);
+                let r = if wait {
+                    let ask = |w| api.reconcile_status(&id, w);
+                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
+                } else {
+                    r
+                };
+                print(out, render::reconcile(&r), &r)?;
+                return Ok(exit_for(r.status, wait));
+            }
+            if select == Selector::default() {
+                let r = api.sync(&connection).await?;
+                let id = r.id.to_string();
+                started(&id);
+                let r = if wait {
+                    let ask = |w| api.sync_status(&id, w);
+                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
+                } else {
+                    r
+                };
+                print(out, render::sync(&r), &r)?;
+                return Ok(exit_for(r.status, wait));
+            }
+            return targeted_sync(&api, out, &resume, &connection, &select, deadline).await;
         }
         Command::Run(RunCmd::Show { id, wait, timeout }) => {
             let deadline = wait.then(|| Deadline::after(timeout));
@@ -452,6 +468,62 @@ fn exit_for(status: RunStatus, waited: bool) -> ExitCode {
         s if waited && !s.is_terminal() => ExitCode::from(3),
         _ => ExitCode::SUCCESS,
     }
+}
+
+/// `sync --heads` with a selector: a reconcile, waited for, then a refresh of the HEADs the
+/// selector chooses in the inventory it recorded. Two runs; the second starts only if the first
+/// succeeded, under the same deadline.
+async fn targeted_sync(
+    api: &Client,
+    out: Output,
+    resume: &Resume,
+    connection: &str,
+    select: &Selector,
+    deadline: Deadline,
+) -> anyhow::Result<ExitCode> {
+    let r = api.reconcile(connection).await?;
+    let id = r.id.to_string();
+    started(&id);
+    let ask = |w| api.reconcile_status(&id, w);
+    let reconcile = wait_until(&id, deadline, resume, ask, |r| r.status).await?;
+    let head_refresh = if reconcile.status == RunStatus::Succeeded {
+        let h = api.refresh_heads(connection, select).await?;
+        let id = h.id.to_string();
+        started(&id);
+        let ask = |w| api.head_refresh_status(&id, w);
+        Some(wait_until(&id, deadline, resume, ask, |r| r.status).await?)
+    } else {
+        eprintln!(
+            "repoplane: the reconcile {}: no HEAD was read",
+            reconcile.status.as_str()
+        );
+        None
+    };
+    let mut table = render::reconcile(&reconcile);
+    if let Some(h) = &head_refresh {
+        table.push('\n');
+        table.push_str(&render::head_refresh(connection, h));
+    }
+    let code = match &head_refresh {
+        Some(h) => exit_for(h.status, true),
+        None => exit_for(reconcile.status, true),
+    };
+    print(
+        out,
+        table,
+        &TargetedSync {
+            reconcile,
+            head_refresh,
+        },
+    )?;
+    Ok(code)
+}
+
+/// What `sync --heads` with a selector prints as JSON: its two runs, as a sync shows its own.
+#[derive(serde::Serialize)]
+struct TargetedSync {
+    reconcile: repoplane_proto::api::Reconcile,
+    head_refresh: Option<repoplane_proto::api::HeadRefresh>,
 }
 
 /// Says on stderr, before any wait, which run a command started: the id to pick it up again
@@ -857,6 +929,53 @@ mod tests {
         );
     }
 
+    /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads, and its
+    /// refresh starts after the reconcile, so it cannot be --async.
+    #[test]
+    fn sync_modes_parse() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["repoplane", "sync"].iter().chain(args)).map(|c| c.command)
+        };
+        let Ok(Command::Sync {
+            heads: false,
+            detach: false,
+            ..
+        }) = parse(&["lab"])
+        else {
+            panic!("sync lab");
+        };
+        let Ok(Command::Sync {
+            heads: true,
+            detach: true,
+            ..
+        }) = parse(&["lab", "--heads", "--async"])
+        else {
+            panic!("sync lab --heads --async");
+        };
+        let Ok(Command::Sync { select, .. }) =
+            parse(&["lab", "--heads", "--topic", "node", "--archived", "false"])
+        else {
+            panic!("sync lab --heads --topic node");
+        };
+        assert_eq!(select.topic, ["node"]);
+        assert!(
+            parse(&["lab", "--topic", "node"]).is_err(),
+            "a selector needs --heads"
+        );
+        assert!(parse(&["lab", "--name", "*-api"]).is_err());
+        assert!(parse(&["lab", "--archived", "true"]).is_err());
+        assert!(
+            parse(&["lab", "--heads", "--topic", "node", "--async"]).is_err(),
+            "a targeted sync waits"
+        );
+        assert!(parse(&["lab", "--async"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["repoplane", "connection", "sync", "lab"]).is_err()
+                && Cli::try_parse_from(["repoplane", "connection", "reconcile", "lab"]).is_err(),
+            "replaced by sync"
+        );
+    }
+
     #[test]
     fn cli_parses_the_spec_example() {
         let cli = Cli::try_parse_from([
@@ -892,7 +1011,7 @@ mod tests {
             "false",
         ])
         .unwrap();
-        Cli::try_parse_from(["repoplane", "connection", "reconcile", "lab", "--wait"]).unwrap();
+        Cli::try_parse_from(["repoplane", "sync", "lab"]).unwrap();
         Cli::try_parse_from([
             "repoplane",
             "repo",

@@ -637,7 +637,7 @@ mod tests {
         assert!(out.contains("… and 1 more"), "{out}");
     }
 
-    /// `connection sync` says what its head refresh could not read, as `refresh-heads` does, and
+    /// `sync --heads` says what its head refresh could not read, as `refresh-heads` does, and
     /// stays as the README shows it when everything was read.
     #[test]
     fn a_sync_names_what_it_could_not_read() {

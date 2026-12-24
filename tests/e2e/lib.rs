@@ -778,15 +778,8 @@ impl Stack {
     }
 
     pub async fn reconcile(&self, connection: &str) -> anyhow::Result<Reconcile> {
-        self.cli_json(&[
-            "connection",
-            "reconcile",
-            connection,
-            "--wait",
-            "--timeout",
-            "20m",
-        ])
-        .await
+        self.cli_json(&["sync", connection, "--timeout", "20m"])
+            .await
     }
 
     /// Reads HEADs of a connection's repositories (all, or those `filter` selects) and waits.

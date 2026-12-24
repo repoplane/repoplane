@@ -274,7 +274,7 @@ pub struct UnreadRepository {
     pub reason: String,
 }
 
-/// `connection sync`: a reconcile, then a head refresh of every active repository, as one run.
+/// `sync --heads`: a reconcile, then a head refresh of every active repository, as one run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Sync {
     pub id: SyncId,

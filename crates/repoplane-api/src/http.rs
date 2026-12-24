@@ -635,7 +635,7 @@ async fn get_head_refresh(
     }
 }
 
-/// `connection sync`: a reconcile, then a head refresh of every active repository. Its
+/// `sync --heads`: a reconcile, then a head refresh of every active repository. Its
 /// reconcile is requested here, so a reconcile already in flight on the connection is refused
 /// rather than joined: the sync would not know when it started.
 async fn request_sync(

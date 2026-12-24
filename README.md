@@ -12,7 +12,7 @@ re-evaluation rather than by counting merged pull requests.
 $ repoplane connection add forgejo --name lab --org acme-services \
     --auth token --base-url http://localhost:3000
 
-$ repoplane connection sync lab --wait
+$ repoplane sync lab --heads
 Sync        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
 Status      succeeded
 Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4 succeeded
@@ -25,15 +25,22 @@ Targeted       6
 Observed       6
 Changed        6
 
-$ repoplane connection reconcile lab --wait
+$ repoplane sync lab
 Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4
 Status      succeeded
 
 Discovered     6
-Recorded       6
+Recorded       0
 Inaccessible   0
 
-$ repoplane repo refresh-heads --connection lab --topic node --wait
+$ repoplane sync lab --heads --topic node
+Reconcile   rec_06G9N0C3D4E5F6G7H8J9K0M1NP
+Status      succeeded
+
+Discovered     6
+Recorded       0
+Inaccessible   0
+
 Refresh     hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS
 Connection  lab
 Status      succeeded
@@ -57,14 +64,19 @@ CONNECTION   FORGE     INVENTORY   REPOS   OBSERVED   NEVER READ   OLDEST HEAD
 lab          forgejo   5m          6       6          0            4m
 ```
 
-`connection sync` is the everyday command: a reconcile, then a head refresh of every repository
-it left active, as one run. Each step is also a command of its own:
+`repoplane sync` is the everyday command, and waits for what it starts (`--async` prints the
+run's id and returns):
 
-- **`connection reconcile`** records *what exists*. *Discovered* is what the forge listed.
+- **`sync lab`** reconciles: it records *what exists*. *Discovered* is what the forge listed.
   *Recorded* is what changed in the inventory, so a second run with nothing changed records 0.
   *Inaccessible* is what a complete listing no longer shows (after a direct lookup confirms it
   gone); those repositories are marked, never deleted. It reads no HEAD, so it costs one to three
   requests per organisation on GitHub, GitLab and Azure DevOps.
+- **`sync lab --heads`** reconciles, then reads the HEAD of every repository the reconcile left
+  active, as one run (`syn_…`). With a selector, `sync lab --heads --topic node` reconciles,
+  then reads only the HEADs the selector chooses in the inventory just recorded: two runs
+  (`rec_…`, then `hrf_…`, which starts only if the reconcile succeeded). A selector without
+  `--heads` is refused: a reconcile always lists the whole organisation.
 - **`repo refresh-heads`** reads *what each repository's default branch points at*, for a
   connection's repositories or only those a selector selects. A scan of the `node` repositories
   reads their HEADs, not the organisation's. *Changed* counts HEADs that moved. `repo list`
@@ -97,7 +109,7 @@ selected nor ruled out, and `repo list` says how many it left out and why
 ([ADR 0015](docs/adr/0015-selectors-choose-repositories-from-the-inventory.md)).
 
 **Runs** outlive the command that starts them. Each command prints the id of the run it
-started on stderr before it waits, so a `--wait` cut short by `--timeout` (exit 3; the run goes
+started on stderr before it waits, so a wait cut short by `--timeout` (exit 3; the run goes
 on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
 `repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
 (`syn_…`). A wait exits 0 when the run succeeded and 1 when it failed.
@@ -125,7 +137,7 @@ warnings are the lines the command also prints on stderr. Exit codes, the first 
 | Exit | When |
 |------|------|
 | `1`  | A run failed or could not be started, or its status could not be read. |
-| `3`  | A run is still going when `--wait` runs out of `--timeout`. |
+| `3`  | A run is still going when the wait runs out of `--timeout`. |
 | `1`  | `--require-complete` was given and a row is not `complete`. |
 | `0`  | Otherwise. |
 
@@ -180,8 +192,7 @@ FORGEJO_TOKEN=… target/debug/repoplane-worker --token localhost=FORGEJO_TOKEN 
 
 target/debug/repoplane connection add forgejo --name lab --org <your-org> \
   --auth token --base-url http://localhost:3000
-target/debug/repoplane connection reconcile lab --wait
-target/debug/repoplane repo refresh-heads --connection lab --wait
+target/debug/repoplane sync lab --heads
 target/debug/repoplane repo list
 target/debug/repoplane status
 ```
