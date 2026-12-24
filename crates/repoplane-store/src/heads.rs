@@ -48,6 +48,20 @@ impl Row {
     }
 }
 
+/// Whether `select` can choose `connection`'s repositories: a valid selector (ADR 0015), and no
+/// topic on a forge without topics. Checked before anything starts: a sync refuses it before
+/// its reconcile, not after.
+pub(crate) fn check_selector(connection: &Connection, select: &Selector) -> Result<SelectorArgs> {
+    let sel = SelectorArgs::new(select)?;
+    if !select.topic.is_empty() && !connection.forge.caps().topics {
+        return Err(StoreError::Invalid(format!(
+            "{} has no repository topics, so connection {:?} cannot be filtered by topic",
+            connection.forge, connection.name
+        )));
+    }
+    Ok(sel)
+}
+
 impl Store {
     /// Starts reading the HEADs of a connection's active repositories that `select` selects.
     /// With nothing to read, the refresh is finished as it is created.
@@ -56,13 +70,7 @@ impl Store {
         connection: &Connection,
         select: &Selector,
     ) -> Result<HeadRefresh> {
-        let sel = SelectorArgs::new(select)?;
-        if !select.topic.is_empty() && !connection.forge.caps().topics {
-            return Err(StoreError::Invalid(format!(
-                "{} has no repository topics, so connection {:?} cannot be filtered by topic",
-                connection.forge, connection.name
-            )));
-        }
+        let sel = check_selector(connection, select)?;
         let mut tx = self.pool.begin().await?;
         // The targets and what the selector cannot decide, in one statement: one snapshot of the
         // inventory, so the refresh's coverage is of the selection it froze.

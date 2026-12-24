@@ -635,16 +635,21 @@ async fn get_head_refresh(
     }
 }
 
-/// `connection sync`: a reconcile, then a head refresh of every active repository. Its
+/// `sync --heads`: a reconcile, then a head refresh of every active repository, or of those the
+/// body's selector chooses in the inventory the reconcile recorded. The selector is checked
+/// before anything starts, and kept with the sync, which requests the refresh itself. Its
 /// reconcile is requested here, so a reconcile already in flight on the connection is refused
 /// rather than joined: the sync would not know when it started.
 async fn request_sync(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(key): Path<String>,
+    body: Option<Json<Selector>>,
 ) -> ApiResult<impl IntoResponse> {
     authorized(&s, &h)?;
     let c = s.store.connection(&key).await?;
+    let select = body.map(|Json(b)| b).unwrap_or_default();
+    s.store.check_sync(&c, &select)?;
     let (mut r, mut created) = s.store.request_reconcile(&c).await?;
     if !created && settle(&s, Run::Reconcile(r.id), r.requested_at).await {
         (r, created) = s.store.request_reconcile(&c).await?;
@@ -659,7 +664,7 @@ async fn request_sync(
             ),
         ));
     }
-    let sync = s.store.create_sync(&c, r.id).await?;
+    let sync = s.store.create_sync(&c, r.id, &select).await?;
     let started = s
         .temporal
         .start_workflow(

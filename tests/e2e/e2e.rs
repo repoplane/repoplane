@@ -92,6 +92,11 @@ async fn inventory() {
             Box::pin(sync(&s)),
         ),
         (
+            "sync reads no HEAD, or only the selected ones",
+            false,
+            Box::pin(sync_modes(&s)),
+        ),
+        (
             "a sync that outlives --timeout is picked up by its id",
             false,
             Box::pin(recovered_by_id(&s)),
@@ -865,19 +870,12 @@ async fn shifting_listing(s: &Suite) -> anyhow::Result<()> {
 /// Temporal holds the run while no worker serves the connection's queue: the worker dies, a
 /// reconcile is requested and cannot finish, a worker comes back, and that same run completes
 /// with the inventory intact. Local only: what is tested is the orchestration, not the forge.
-/// `connection sync`: a reconcile, then a head refresh of every active repository, each a run
-/// of its own under the sync.
+/// `sync --heads`: a reconcile, then a head refresh of every active repository, each a run of
+/// its own under the sync.
 async fn sync(s: &Suite) -> anyhow::Result<()> {
     let r: repoplane_proto::api::Sync = s
         .stack
-        .cli_json(&[
-            "connection",
-            "sync",
-            &s.connection,
-            "--wait",
-            "--timeout",
-            "20m",
-        ])
+        .cli_json(&["sync", &s.connection, "--heads", "--timeout", "20m"])
         .await?;
     anyhow::ensure!(
         r.status.as_str() == "succeeded",
@@ -924,6 +922,129 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `sync` alone reconciles and reads no HEAD; `sync --heads` with a selector is one sync that
+/// reconciles, then reads only the HEADs the selector chooses; a selector that cannot choose is
+/// refused before anything starts.
+async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
+    use repoplane_proto::api::{Reconcile, Repository, Sync};
+    let reads = |repos: Vec<Repository>| {
+        repos
+            .into_iter()
+            .map(|r| (r.full_name, r.head_read_at))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = reads(s.stack.repos(&s.connection, false).await?);
+
+    let (code, r, stderr) = s
+        .stack
+        .cli_exit::<Reconcile>(&["sync", &s.connection, "--timeout", "20m"])
+        .await?;
+    anyhow::ensure!(
+        code == Some(0)
+            && r.status.as_str() == "succeeded"
+            && stderr.contains(&format!("started {}", r.id)),
+        "sync: exit {code:?}, reconcile {}: {stderr}",
+        r.status.as_str()
+    );
+    let after = reads(s.stack.repos(&s.connection, false).await?);
+    anyhow::ensure!(
+        after == before,
+        "an inventory sync read HEADs: {:?}",
+        after
+            .iter()
+            .filter(|(n, t)| before.get(*n) != Some(*t))
+            .collect::<Vec<_>>()
+    );
+
+    // One repository's name, and every repository bearing it.
+    let name = s
+        .stack
+        .repos(&s.connection, false)
+        .await?
+        .into_iter()
+        .find(|r| !r.empty && !r.archived)
+        .context("a readable repository")?
+        .name;
+    let selected = s
+        .stack
+        .cli_json::<Report<Repository>>(&[
+            "repo",
+            "list",
+            "--connection",
+            &s.connection,
+            "--name",
+            &name,
+        ])
+        .await?
+        .items
+        .into_iter()
+        .map(|r| r.full_name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let (code, t, stderr) = s
+        .stack
+        .cli_exit::<Sync>(&[
+            "sync",
+            &s.connection,
+            "--heads",
+            "--name",
+            &name,
+            "--timeout",
+            "20m",
+        ])
+        .await?;
+    let h = t
+        .head_refresh
+        .as_ref()
+        .context("a targeted sync reads HEADs")?;
+    anyhow::ensure!(
+        code == Some(0)
+            && t.status.as_str() == "succeeded"
+            && t.selector.name.as_deref() == Some(name.as_str())
+            && t.reconcile.status.as_str() == "succeeded"
+            && h.status.as_str() == "succeeded"
+            && h.targeted == selected.len() as i64
+            && h.observed == h.targeted
+            && stderr.contains(&format!("started {}", t.id)),
+        "sync --heads --name {name}: exit {code:?}, sync {} reconcile {}, refresh {} targeted {} \
+         observed {} of {} selected: {stderr}",
+        t.status.as_str(),
+        t.reconcile.status.as_str(),
+        h.status.as_str(),
+        h.targeted,
+        h.observed,
+        selected.len()
+    );
+    let after = reads(s.stack.repos(&s.connection, false).await?);
+    let read: Vec<_> = after
+        .iter()
+        .filter(|(n, t)| before.get(*n) != Some(*t))
+        .map(|(n, _)| n.clone())
+        .collect();
+    anyhow::ensure!(
+        read.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            == selected,
+        "a sync of {name} read {read:?}, want {selected:?}"
+    );
+
+    // A selector that cannot choose is refused before anything starts: no run, no id.
+    let bad: &[&str] = if s.side.forge.caps().topics {
+        &["--name", "acme/*"]
+    } else {
+        &["--topic", "node"]
+    };
+    let mut args = vec!["sync", &s.connection, "--heads"];
+    args.extend(bad);
+    let refused = s.stack.cli(&args).await;
+    let Err(e) = refused else {
+        anyhow::bail!("sync --heads {bad:?} was accepted");
+    };
+    let e = e.to_string();
+    anyhow::ensure!(!e.contains("started"), "a refused sync started a run: {e}");
+    Ok(())
+}
+
 /// A `--wait` that runs out exits 3 and leaves the sync going; the id it printed on stderr
 /// is enough to wait for that same sync, and to show its reconcile and head refresh, without
 /// starting anything. The forge's listings are held so the sync cannot end inside the timeout.
@@ -951,7 +1072,15 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(true);
     let first = s
         .stack
-        .cli_exit::<Sync>(&["connection", "sync", conn, "--wait", "--timeout", "2s"])
+        .cli_exit::<Sync>(&[
+            "sync",
+            conn,
+            "--heads",
+            "--archived",
+            "false",
+            "--timeout",
+            "2s",
+        ])
         .await;
     // Whatever happened, the forge answers again.
     proxy.hold_listings(false);
@@ -987,6 +1116,27 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     let h = done
         .head_refresh
         .ok_or_else(|| anyhow::anyhow!("the sync has no head refresh"))?;
+    // Cut short before its reconcile ended, a targeted sync still reads its selection: the
+    // sync keeps the selector and requests the refresh itself.
+    let unarchived = s
+        .stack
+        .cli_json::<Report<repoplane_proto::api::Repository>>(&[
+            "repo",
+            "list",
+            "--connection",
+            conn,
+            "--archived",
+            "false",
+        ])
+        .await?
+        .items
+        .len() as i64;
+    anyhow::ensure!(
+        done.selector.archived == Some(false) && h.targeted == unarchived && unarchived > 0,
+        "the sync's refresh: selector {:?}, targeted {}, want {unarchived} unarchived",
+        done.selector,
+        h.targeted
+    );
     let rec: Reconcile = s
         .stack
         .cli_json(&["run", "show", &done.reconcile.id.to_string()])
@@ -1014,7 +1164,7 @@ async fn terminated(s: &Suite) -> anyhow::Result<()> {
     let outcome = async {
         let started: repoplane_proto::api::Reconcile = s
             .stack
-            .cli_json(&["connection", "reconcile", &s.connection])
+            .cli_json(&["sync", &s.connection, "--async"])
             .await?;
         let id = started.id.to_string();
         s.stack
@@ -1066,7 +1216,7 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
         .await?;
     proxy.hold_listings(true);
     let started: repoplane_proto::api::Reconcile =
-        s.stack.cli_json(&["connection", "reconcile", conn]).await?;
+        s.stack.cli_json(&["sync", conn, "--async"]).await?;
     let id = started.id.to_string();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while proxy.held() == 0 && std::time::Instant::now() < deadline {
@@ -1137,7 +1287,7 @@ async fn rate_limited(s: &Suite) -> anyhow::Result<()> {
         .await?;
     proxy.rate_limit_next(1);
     let started: repoplane_proto::api::Reconcile =
-        s.stack.cli_json(&["connection", "reconcile", conn]).await?;
+        s.stack.cli_json(&["sync", conn, "--async"]).await?;
     let id = started.id.to_string();
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
     let waiting: repoplane_proto::api::Reconcile = s.stack.cli_json(&["run", "show", &id]).await?;
@@ -1187,17 +1337,7 @@ async fn refused(s: &Suite) -> anyhow::Result<()> {
         .await?;
     proxy.refuse_token(true);
     let begun = std::time::Instant::now();
-    let out = s
-        .stack
-        .cli(&[
-            "connection",
-            "reconcile",
-            conn,
-            "--wait",
-            "--output",
-            "json",
-        ])
-        .await;
+    let out = s.stack.cli(&["sync", conn, "--output", "json"]).await;
     let err = out
         .expect_err("a refused token must fail the reconcile")
         .to_string();
@@ -1282,16 +1422,7 @@ async fn no_token(s: &Suite) -> anyhow::Result<()> {
     let begun = std::time::Instant::now();
     let out = s
         .stack
-        .cli(&[
-            "connection",
-            "reconcile",
-            conn,
-            "--wait",
-            "--timeout",
-            "2m",
-            "--output",
-            "json",
-        ])
+        .cli(&["sync", conn, "--timeout", "2m", "--output", "json"])
         .await;
     let Err(err) = out else {
         anyhow::bail!("a reconcile with no token for its forge succeeded");

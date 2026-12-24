@@ -274,13 +274,17 @@ pub struct UnreadRepository {
     pub reason: String,
 }
 
-/// `connection sync`: a reconcile, then a head refresh of every active repository, as one run.
+/// `sync --heads`: a reconcile, then a head refresh of every active repository, as one run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Sync {
     pub id: SyncId,
     pub connection_id: ConnectionId,
     pub status: RunStatus,
     pub error: Option<String>,
+    /// The repositories whose HEADs the sync reads, in the inventory its reconcile recorded;
+    /// empty, every active one.
+    #[serde(default, skip_serializing_if = "Selector::is_empty")]
+    pub selector: Selector,
     pub reconcile: Reconcile,
     /// Absent until the reconcile has succeeded and the refresh is requested.
     pub head_refresh: Option<HeadRefresh>,

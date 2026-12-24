@@ -323,6 +323,18 @@ fn unread_lines(r: &HeadRefresh) -> String {
 /// Observed       6
 /// Changed        6
 /// ```
+/// A selector as the flags that give it: `--topic node --topic go --archived false`.
+fn selector(s: &repoplane_proto::api::Selector) -> String {
+    let mut parts: Vec<String> = s.topic.iter().map(|t| format!("--topic {t}")).collect();
+    if let Some(n) = &s.name {
+        parts.push(format!("--name {n}"));
+    }
+    if let Some(a) = s.archived {
+        parts.push(format!("--archived {a}"));
+    }
+    parts.join(" ")
+}
+
 pub fn sync(r: &Sync) -> String {
     let mut out = format!(
         "{:<12}{}\n{:<12}{}\n",
@@ -333,6 +345,9 @@ pub fn sync(r: &Sync) -> String {
     );
     if let Some(e) = &r.error {
         out.push_str(&format!("{:<12}{e}\n", "Error"));
+    }
+    if !r.selector.is_empty() {
+        out.push_str(&format!("{:<12}{}\n", "Selector", selector(&r.selector)));
     }
     out.push_str(&format!(
         "{:<12}{} {}\n",
@@ -557,6 +572,7 @@ mod tests {
             connection_id,
             status: RunStatus::Succeeded,
             error: None,
+            selector: Default::default(),
             reconcile: Reconcile {
                 id: "rec_06G9N084KXVH9BQD3DW01R4TA4".parse().unwrap(),
                 connection_id,
@@ -601,6 +617,25 @@ mod tests {
         assert!(readme.contains(&out), "README does not show:\n{out}");
     }
 
+    /// A targeted sync says which repositories it read, as the flags that chose them.
+    #[test]
+    fn a_targeted_sync_matches_the_readme() {
+        let mut r = a_sync();
+        r.id = "syn_06G9N0D4E5F6G7H8J9K0M1NPQR".parse().unwrap();
+        r.selector.topic = vec!["node".into()];
+        r.reconcile.id = "rec_06G9N0C3D4E5F6G7H8J9K0M1NP".parse().unwrap();
+        r.reconcile.recorded = 0;
+        let h = r.head_refresh.as_mut().unwrap();
+        h.id = "hrf_06G9N0E5F6G7H8J9K0M1NPQRST".parse().unwrap();
+        (h.targeted, h.observed, h.changed) = (3, 3, 0);
+        let readme =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))
+                .unwrap();
+        let out = sync(&r);
+        assert!(out.contains("Selector    --topic node\n"), "{out}");
+        assert!(readme.contains(&out), "README does not show:\n{out}");
+    }
+
     /// Unread repositories are counted and named, with the forge's reason, and a refresh with
     /// none says nothing of them.
     #[test]
@@ -637,7 +672,7 @@ mod tests {
         assert!(out.contains("… and 1 more"), "{out}");
     }
 
-    /// `connection sync` says what its head refresh could not read, as `refresh-heads` does, and
+    /// `sync --heads` says what its head refresh could not read, as `refresh-heads` does, and
     /// stays as the README shows it when everything was read.
     #[test]
     fn a_sync_names_what_it_could_not_read() {

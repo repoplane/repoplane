@@ -207,7 +207,7 @@ fn fail(message: String) -> WorkflowTermination {
     ApplicationFailure::non_retryable(message).into()
 }
 
-/// `connection reconcile`: brings the inventory in sync with the organisation. Lists every
+/// `sync` (and the first step of `sync --heads`): brings the inventory in sync with the organisation. Lists every
 /// page, records it, looks up by id every known repository the listing did not return, and
 /// only then marks the ones the forge confirms gone (ADR 0005).
 #[workflow]
@@ -506,7 +506,7 @@ async fn read_heads(
     Ok(())
 }
 
-/// `connection sync`: a reconcile, then a head refresh of every repository it left active, each
+/// `sync --heads`: a reconcile, then a head refresh of every repository it left active, each
 /// as a child workflow under its own run id, so each step is a run of its own too, readable and
 /// recorded as when it is run alone. A step that fails has recorded why; the sync records it
 /// again, as the reason the sync stopped.

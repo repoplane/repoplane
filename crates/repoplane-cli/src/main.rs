@@ -58,6 +58,40 @@ enum Command {
     /// How fresh each connection is: inventory age, active repositories, HEADs observed,
     /// HEADs never read and the oldest HEAD's age. Reads only; starts nothing.
     Status,
+    /// Bring a connection up to date, and wait for it.
+    ///
+    /// `sync lab` reconciles: lists the organisation and records what exists, reading no HEAD
+    /// (rec_…). `sync lab --heads` then reads the HEAD of every repository the reconcile left
+    /// active, as one run (syn_…). `sync lab --heads --topic node` reads only the HEADs the
+    /// selector chooses in the inventory the reconcile recorded, in the same one run: the API
+    /// checks the selector before anything starts, and requests the refresh itself.
+    ///
+    /// The run's id is printed on stderr as it starts. Exits 0 when it succeeded, 1 when it
+    /// failed, and 3 when --timeout ran out first: the run goes on, and `repoplane run wait
+    /// <id>` picks it up.
+    #[command(group(
+        clap::ArgGroup::new("selector")
+            .args(["topic", "name", "archived"])
+            .multiple(true)
+            .requires("heads")
+    ))]
+    Sync {
+        /// The connection, by name or id.
+        connection: String,
+        /// Also read the default-branch HEADs: every active repository's, or the selector's.
+        #[arg(long)]
+        heads: bool,
+        /// Only these repositories' HEADs (needs --heads). The inventory is always reconciled
+        /// whole.
+        #[command(flatten)]
+        select: SelectArgs,
+        /// Print the run's id and return without waiting; `repoplane run wait <id>` waits.
+        #[arg(long = "async", id = "detach")]
+        detach: bool,
+        /// How long to wait.
+        #[arg(long, default_value = "60m", value_parser = parse_duration)]
+        timeout: Duration,
+    },
 }
 
 #[derive(Subcommand)]
@@ -68,27 +102,6 @@ enum ConnectionCmd {
     List,
     /// Show one connection, by name or id.
     Show { connection: String },
-    /// Reconcile, then read the HEAD of every repository it left active: an up-to-date
-    /// inventory, HEADs included, in one run.
-    Sync {
-        connection: String,
-        /// Wait for the sync to finish, and exit non-zero if it fails.
-        #[arg(long)]
-        wait: bool,
-        /// How long --wait waits.
-        #[arg(long, default_value = "60m", value_parser = parse_duration)]
-        timeout: Duration,
-    },
-    /// List the organisation's repositories now and record them.
-    Reconcile {
-        connection: String,
-        /// Wait for the run to finish, and exit non-zero if it fails.
-        #[arg(long)]
-        wait: bool,
-        /// How long --wait waits.
-        #[arg(long, default_value = "30m", value_parser = parse_duration)]
-        timeout: Duration,
-    },
 }
 
 #[derive(Args)]
@@ -301,34 +314,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let c = api.connection(&connection).await?;
             print(out, render::connection(&c), &c)?;
         }
-        Command::Connection(ConnectionCmd::Reconcile {
+        Command::Sync {
             connection,
-            wait,
+            heads,
+            select,
+            detach,
             timeout,
-        }) => {
-            let r = api.reconcile(&connection).await?;
+        } => {
+            let wait = !detach;
+            let deadline = Deadline::after(timeout);
+            let select = Selector::from(select);
+            if !heads {
+                let r = api.reconcile(&connection).await?;
+                let id = r.id.to_string();
+                started(&id);
+                let r = if wait {
+                    let ask = |w| api.reconcile_status(&id, w);
+                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
+                } else {
+                    r
+                };
+                print(out, render::reconcile(&r), &r)?;
+                return Ok(exit_for(r.status, wait));
+            }
+            let r = api.sync(&connection, &select).await?;
             let id = r.id.to_string();
             started(&id);
             let r = if wait {
-                let deadline = Deadline::after(timeout);
-                let ask = |w| api.reconcile_status(&id, w);
-                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
-            } else {
-                r
-            };
-            print(out, render::reconcile(&r), &r)?;
-            return Ok(exit_for(r.status, wait));
-        }
-        Command::Connection(ConnectionCmd::Sync {
-            connection,
-            wait,
-            timeout,
-        }) => {
-            let r = api.sync(&connection).await?;
-            let id = r.id.to_string();
-            started(&id);
-            let r = if wait {
-                let deadline = Deadline::after(timeout);
                 let ask = |w| api.sync_status(&id, w);
                 wait_until(&id, deadline, &resume, ask, |r| r.status).await?
             } else {
@@ -857,6 +869,52 @@ mod tests {
         );
     }
 
+    /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads.
+    #[test]
+    fn sync_modes_parse() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["repoplane", "sync"].iter().chain(args)).map(|c| c.command)
+        };
+        let Ok(Command::Sync {
+            heads: false,
+            detach: false,
+            ..
+        }) = parse(&["lab"])
+        else {
+            panic!("sync lab");
+        };
+        let Ok(Command::Sync {
+            heads: true,
+            detach: true,
+            ..
+        }) = parse(&["lab", "--heads", "--async"])
+        else {
+            panic!("sync lab --heads --async");
+        };
+        let Ok(Command::Sync { select, .. }) =
+            parse(&["lab", "--heads", "--topic", "node", "--archived", "false"])
+        else {
+            panic!("sync lab --heads --topic node");
+        };
+        assert_eq!(select.topic, ["node"]);
+        assert!(
+            parse(&["lab", "--topic", "node"]).is_err(),
+            "a selector needs --heads"
+        );
+        assert!(parse(&["lab", "--name", "*-api"]).is_err());
+        assert!(parse(&["lab", "--archived", "true"]).is_err());
+        assert!(
+            parse(&["lab", "--heads", "--topic", "node", "--async"]).is_ok(),
+            "a targeted sync is one run, which need not be waited for"
+        );
+        assert!(parse(&["lab", "--async"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["repoplane", "connection", "sync", "lab"]).is_err()
+                && Cli::try_parse_from(["repoplane", "connection", "reconcile", "lab"]).is_err(),
+            "replaced by sync"
+        );
+    }
+
     #[test]
     fn cli_parses_the_spec_example() {
         let cli = Cli::try_parse_from([
@@ -892,7 +950,7 @@ mod tests {
             "false",
         ])
         .unwrap();
-        Cli::try_parse_from(["repoplane", "connection", "reconcile", "lab", "--wait"]).unwrap();
+        Cli::try_parse_from(["repoplane", "sync", "lab"]).unwrap();
         Cli::try_parse_from([
             "repoplane",
             "repo",

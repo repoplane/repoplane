@@ -8,6 +8,7 @@ use repoplane_proto::id::{ConnectionId, HeadRefreshId, ReconcileId, SyncId};
 use repoplane_proto::inventory::SyncHeads;
 use uuid::Uuid;
 
+use crate::heads::check_selector;
 use crate::{Result, Store, StoreError, parse_status};
 
 #[derive(sqlx::FromRow)]
@@ -16,6 +17,7 @@ struct Row {
     connection_id: Uuid,
     reconcile_id: Uuid,
     head_refresh_id: Option<Uuid>,
+    selector: Option<sqlx::types::Json<Selector>>,
     status: String,
     error: Option<String>,
     requested_at: DateTime<Utc>,
@@ -24,21 +26,32 @@ struct Row {
 }
 
 impl Store {
-    /// Records a sync over a reconcile just requested for it.
+    /// Refuses a selector that cannot choose `connection`'s repositories, as a head refresh
+    /// would: for a sync, before its reconcile is requested.
+    pub fn check_sync(&self, connection: &Connection, select: &Selector) -> Result<()> {
+        check_selector(connection, select).map(|_| ())
+    }
+
+    /// Records a sync over a reconcile just requested for it. Its head refresh will read the
+    /// repositories `select` chooses (all, when it is empty) once the reconcile has succeeded.
     pub async fn create_sync(
         &self,
         connection: &Connection,
         reconcile: ReconcileId,
+        select: &Selector,
     ) -> Result<Sync> {
+        check_selector(connection, select)?;
         let id = SyncId::new();
+        let selector = (!select.is_empty()).then_some(sqlx::types::Json(select));
         sqlx::query(
-            "insert into syncs (id, organization_id, connection_id, reconcile_id, status)
-             values ($1, $2, $3, $4, 'queued')",
+            "insert into syncs (id, organization_id, connection_id, reconcile_id, selector, status)
+             values ($1, $2, $3, $4, $5, 'queued')",
         )
         .bind(id.uuid())
         .bind(self.org.uuid())
         .bind(connection.id.uuid())
         .bind(reconcile.uuid())
+        .bind(selector)
         .execute(&self.pool)
         .await?;
         self.sync(id).await
@@ -46,7 +59,7 @@ impl Store {
 
     pub async fn sync(&self, id: SyncId) -> Result<Sync> {
         let row: Option<Row> = sqlx::query_as(
-            "select id, connection_id, reconcile_id, head_refresh_id, status, error,
+            "select id, connection_id, reconcile_id, head_refresh_id, selector, status, error,
                     requested_at, started_at, finished_at
              from syncs where organization_id = $1 and id = $2",
         )
@@ -67,6 +80,7 @@ impl Store {
             connection_id: ConnectionId::from_uuid(row.connection_id),
             status: parse_status(&row.status)?,
             error: row.error,
+            selector: row.selector.map(|s| s.0).unwrap_or_default(),
             reconcile,
             head_refresh,
             requested_at: row.requested_at,
@@ -92,24 +106,26 @@ impl Store {
         Ok(())
     }
 
-    /// Requests the sync's head refresh, of every active repository of its connection, once:
-    /// asked again, it returns the one already requested.
+    /// Requests the sync's head refresh, of the active repositories of its connection its
+    /// selector chooses (every one, without a selector), once: asked again, it returns the one
+    /// already requested.
     pub async fn sync_heads(&self, sync: SyncId) -> Result<SyncHeads> {
-        let (connection_id, existing): (Uuid, Option<Uuid>) =
-            sqlx::query_as("select connection_id, head_refresh_id from syncs where id = $1")
-                .bind(sync.uuid())
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| StoreError::NotFound(format!("sync {sync}")))?;
+        type Asked = (Uuid, Option<Uuid>, Option<sqlx::types::Json<Selector>>);
+        let (connection_id, existing, selector): Asked = sqlx::query_as(
+            "select connection_id, head_refresh_id, selector from syncs where id = $1",
+        )
+        .bind(sync.uuid())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("sync {sync}")))?;
         let refresh = match existing {
             Some(h) => self.head_refresh(HeadRefreshId::from_uuid(h)).await?,
             None => {
                 let connection = self
                     .connection(&ConnectionId::from_uuid(connection_id).to_string())
                     .await?;
-                let r = self
-                    .request_head_refresh(&connection, &Selector::default())
-                    .await?;
+                let select = selector.map(|s| s.0).unwrap_or_default();
+                let r = self.request_head_refresh(&connection, &select).await?;
                 sqlx::query(
                     "update syncs set head_refresh_id = $2 where id = $1 and head_refresh_id is null",
                 )
