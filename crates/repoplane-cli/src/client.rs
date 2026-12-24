@@ -100,10 +100,11 @@ impl Client {
         self.send(req).await
     }
 
-    pub async fn sync(&self, key: &str) -> anyhow::Result<Sync> {
+    pub async fn sync(&self, key: &str, select: &Selector) -> anyhow::Result<Sync> {
         self.send(
             self.http
-                .post(self.url(&format!("/connections/{}/syncs", seg(key)))),
+                .post(self.url(&format!("/connections/{}/syncs", seg(key))))
+                .json(select),
         )
         .await
     }

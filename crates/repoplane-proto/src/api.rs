@@ -281,6 +281,10 @@ pub struct Sync {
     pub connection_id: ConnectionId,
     pub status: RunStatus,
     pub error: Option<String>,
+    /// The repositories whose HEADs the sync reads, in the inventory its reconcile recorded;
+    /// empty, every active one.
+    #[serde(default, skip_serializing_if = "Selector::is_empty")]
+    pub selector: Selector,
     pub reconcile: Reconcile,
     /// Absent until the reconcile has succeeded and the refresh is requested.
     pub head_refresh: Option<HeadRefresh>,

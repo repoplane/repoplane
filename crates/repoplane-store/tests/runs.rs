@@ -29,6 +29,7 @@ async fn runs() {
     finishing_a_reconcile_marks_what_it_did_not_see_once(&store).await;
     a_late_failure_does_not_undo_a_success(&store).await;
     a_sync_requests_its_refresh_once(&store).await;
+    a_sync_reads_the_heads_its_selector_chooses(&store).await;
     a_failed_sync_fails_the_step_in_flight(&store).await;
     a_repository_refused_is_unread_and_keeps_its_head(&store).await;
     a_refresh_refused_everything_fails(&store).await;
@@ -353,7 +354,10 @@ async fn a_sync_requests_its_refresh_once(store: &Store) {
     reconcile(store, &c, &[repo("1", "main", &[]), repo("2", "main", &[])]).await;
     let (r, created) = store.request_reconcile(&c).await.unwrap();
     assert!(created);
-    let sync = store.create_sync(&c, r.id).await.unwrap();
+    let sync = store
+        .create_sync(&c, r.id, &Selector::default())
+        .await
+        .unwrap();
     store.start_sync(sync.id).await.unwrap();
     let first = store.sync_heads(sync.id).await.unwrap();
     let again = store.sync_heads(sync.id).await.unwrap();
@@ -369,7 +373,10 @@ async fn a_failed_sync_fails_the_step_in_flight(store: &Store) {
     let c = connection(store, "sync-fail").await;
     reconcile(store, &c, &[repo("1", "main", &[])]).await;
     let (r, _) = store.request_reconcile(&c).await.unwrap();
-    let sync = store.create_sync(&c, r.id).await.unwrap();
+    let sync = store
+        .create_sync(&c, r.id, &Selector::default())
+        .await
+        .unwrap();
     store.start_sync(sync.id).await.unwrap();
     store.start_reconcile(r.id).await.unwrap();
     store
@@ -955,4 +962,66 @@ async fn disabled_repositories_recorded_as_empty_were_never_read(store: &Store) 
         observed(store.repositories(&list(other.id)).await.unwrap().items),
         [("archived".to_string(), true, true)]
     );
+}
+
+/// `sync --heads --topic node`: the selector is kept with the sync, and its refresh, requested
+/// once the reconcile has recorded the inventory, chooses in that inventory: a repository the
+/// reconcile found is read. A selector that cannot choose is refused before anything starts.
+async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
+    let c = connection(store, "sync-select").await;
+    reconcile(
+        store,
+        &c,
+        &[
+            repo("node-api", "main", &["node"]),
+            repo("go-api", "main", &["go"]),
+        ],
+    )
+    .await;
+    let node = Selector {
+        topic: vec!["node".into()],
+        ..Selector::default()
+    };
+    let (r, created) = store.request_reconcile(&c).await.unwrap();
+    assert!(created);
+    let sync = store.create_sync(&c, r.id, &node).await.unwrap();
+    assert_eq!(sync.selector, node);
+    assert_eq!(store.sync(sync.id).await.unwrap().selector, node);
+    store.start_sync(sync.id).await.unwrap();
+
+    // The sync's reconcile finds a new node repository; its refresh reads it.
+    store.start_reconcile(r.id).await.unwrap();
+    store
+        .record_page(
+            r.id,
+            &[
+                repo("node-api", "main", &["node"]),
+                repo("go-api", "main", &["go"]),
+                repo("node-new", "main", &["node"]),
+            ],
+        )
+        .await
+        .unwrap();
+    store.finish_reconcile(r.id).await.unwrap();
+    let heads = store.sync_heads(sync.id).await.unwrap();
+    let (_, targets) = (
+        heads.refresh,
+        store.start_refresh(heads.refresh).await.unwrap(),
+    );
+    let mut read: Vec<_> = targets.into_iter().map(|t| t.repo.external_id).collect();
+    read.sort();
+    assert_eq!(read, ["node-api", "node-new"]);
+    let h = store.sync(sync.id).await.unwrap().head_refresh.unwrap();
+    assert_eq!((h.targeted, h.unselected), (2, Some(0)));
+
+    // Refused before a reconcile is asked for: a topic where the forge has none, a bad name.
+    let ado = connection_of(store, "sync-select-ado", ForgeKind::Azuredevops).await;
+    let e = store.check_sync(&ado, &node).unwrap_err().to_string();
+    assert!(e.contains("no repository topics"), "{e}");
+    let slash = Selector {
+        name: Some("acme/*".into()),
+        ..Selector::default()
+    };
+    assert!(store.check_sync(&c, &slash).is_err());
+    assert!(store.check_sync(&ado, &Selector::default()).is_ok());
 }

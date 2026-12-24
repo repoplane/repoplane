@@ -922,15 +922,11 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `sync` alone reconciles and reads no HEAD; `sync --heads` with a selector reconciles, then
-/// reads only the HEADs the selector chooses: two runs, both ids on stderr, exit 0.
+/// `sync` alone reconciles and reads no HEAD; `sync --heads` with a selector is one sync that
+/// reconciles, then reads only the HEADs the selector chooses; a selector that cannot choose is
+/// refused before anything starts.
 async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
-    use repoplane_proto::api::{HeadRefresh, Reconcile, Repository};
-    #[derive(serde::Deserialize)]
-    struct TargetedSync {
-        reconcile: Reconcile,
-        head_refresh: Option<HeadRefresh>,
-    }
+    use repoplane_proto::api::{Reconcile, Repository, Sync};
     let reads = |repos: Vec<Repository>| {
         repos
             .into_iter()
@@ -986,7 +982,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
         .collect::<std::collections::BTreeSet<_>>();
     let (code, t, stderr) = s
         .stack
-        .cli_exit::<TargetedSync>(&[
+        .cli_exit::<Sync>(&[
             "sync",
             &s.connection,
             "--heads",
@@ -996,17 +992,22 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
             "20m",
         ])
         .await?;
-    let h = t.head_refresh.context("a targeted sync reads HEADs")?;
+    let h = t
+        .head_refresh
+        .as_ref()
+        .context("a targeted sync reads HEADs")?;
     anyhow::ensure!(
         code == Some(0)
+            && t.status.as_str() == "succeeded"
+            && t.selector.name.as_deref() == Some(name.as_str())
             && t.reconcile.status.as_str() == "succeeded"
             && h.status.as_str() == "succeeded"
             && h.targeted == selected.len() as i64
             && h.observed == h.targeted
-            && stderr.contains(&format!("started {}", t.reconcile.id))
-            && stderr.contains(&format!("started {}", h.id)),
-        "sync --heads --name {name}: exit {code:?}, reconcile {}, refresh {} targeted {} \
+            && stderr.contains(&format!("started {}", t.id)),
+        "sync --heads --name {name}: exit {code:?}, sync {} reconcile {}, refresh {} targeted {} \
          observed {} of {} selected: {stderr}",
+        t.status.as_str(),
         t.reconcile.status.as_str(),
         h.status.as_str(),
         h.targeted,
@@ -1026,6 +1027,21 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
             == selected,
         "a sync of {name} read {read:?}, want {selected:?}"
     );
+
+    // A selector that cannot choose is refused before anything starts: no run, no id.
+    let bad: &[&str] = if s.side.forge.caps().topics {
+        &["--name", "acme/*"]
+    } else {
+        &["--topic", "node"]
+    };
+    let mut args = vec!["sync", &s.connection, "--heads"];
+    args.extend(bad);
+    let refused = s.stack.cli(&args).await;
+    let Err(e) = refused else {
+        anyhow::bail!("sync --heads {bad:?} was accepted");
+    };
+    let e = e.to_string();
+    anyhow::ensure!(!e.contains("started"), "a refused sync started a run: {e}");
     Ok(())
 }
 
@@ -1056,7 +1072,15 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(true);
     let first = s
         .stack
-        .cli_exit::<Sync>(&["sync", conn, "--heads", "--timeout", "2s"])
+        .cli_exit::<Sync>(&[
+            "sync",
+            conn,
+            "--heads",
+            "--archived",
+            "false",
+            "--timeout",
+            "2s",
+        ])
         .await;
     // Whatever happened, the forge answers again.
     proxy.hold_listings(false);
@@ -1092,6 +1116,27 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     let h = done
         .head_refresh
         .ok_or_else(|| anyhow::anyhow!("the sync has no head refresh"))?;
+    // Cut short before its reconcile ended, a targeted sync still reads its selection: the
+    // sync keeps the selector and requests the refresh itself.
+    let unarchived = s
+        .stack
+        .cli_json::<Report<repoplane_proto::api::Repository>>(&[
+            "repo",
+            "list",
+            "--connection",
+            conn,
+            "--archived",
+            "false",
+        ])
+        .await?
+        .items
+        .len() as i64;
+    anyhow::ensure!(
+        done.selector.archived == Some(false) && h.targeted == unarchived && unarchived > 0,
+        "the sync's refresh: selector {:?}, targeted {}, want {unarchived} unarchived",
+        done.selector,
+        h.targeted
+    );
     let rec: Reconcile = s
         .stack
         .cli_json(&["run", "show", &done.reconcile.id.to_string()])

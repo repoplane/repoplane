@@ -34,20 +34,18 @@ Recorded       0
 Inaccessible   0
 
 $ repoplane sync lab --heads --topic node
-Reconcile   rec_06G9N0C3D4E5F6G7H8J9K0M1NP
+Sync        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 Status      succeeded
+Selector    --topic node
+Reconcile   rec_06G9N0C3D4E5F6G7H8J9K0M1NP succeeded
+Refresh     hrf_06G9N0E5F6G7H8J9K0M1NPQRST succeeded
 
 Discovered     6
 Recorded       0
 Inaccessible   0
-
-Refresh     hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS
-Connection  lab
-Status      succeeded
-
 Targeted       3
 Observed       3
-Changed        3
+Changed        0
 
 $ repoplane repo list --topic node --archived false
 REPOSITORY                    BRANCH   ARCHIVED   HEAD       TOPICS
@@ -73,10 +71,14 @@ run's id and returns):
   gone); those repositories are marked, never deleted. It reads no HEAD, so it costs one to three
   requests per organisation on GitHub, GitLab and Azure DevOps.
 - **`sync lab --heads`** reconciles, then reads the HEAD of every repository the reconcile left
-  active, as one run (`syn_…`). With a selector, `sync lab --heads --topic node` reconciles,
-  then reads only the HEADs the selector chooses in the inventory just recorded: two runs
-  (`rec_…`, then `hrf_…`, which starts only if the reconcile succeeded). A selector without
-  `--heads` is refused: a reconcile always lists the whole organisation.
+  active, as one run (`syn_…`). With a selector, `sync lab --heads --topic node` is the same
+  one run, reading only the HEADs the selector chooses in the inventory its reconcile recorded.
+  The API checks the selector before anything starts (a topic on Azure DevOps, a name with a
+  `/`), and keeps it with the sync, which requests the refresh itself once the reconcile has
+  succeeded: a sync cut short by `--timeout`, or by a lost terminal, still reads its HEADs, and
+  `run wait syn_…` waits for both. A sync is refused while a reconcile of the connection is
+  running. A selector without `--heads` is refused: a reconcile always lists the whole
+  organisation.
 - **`repo refresh-heads`** reads *what each repository's default branch points at*, for a
   connection's repositories or only those a selector selects. A scan of the `node` repositories
   reads their HEADs, not the organisation's. *Changed* counts HEADs that moved. `repo list`

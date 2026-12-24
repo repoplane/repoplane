@@ -60,12 +60,13 @@ enum Command {
     Status,
     /// Bring a connection up to date, and wait for it.
     ///
-    /// `sync lab` reconciles: lists the organisation and records what exists, reading no HEAD.
-    /// `sync lab --heads` then reads the HEAD of every repository the reconcile left active, as
-    /// one run (syn_…). `sync lab --heads --topic node` reads only the HEADs the selector
-    /// chooses, once the reconcile has succeeded: two runs (rec_…, then hrf_…).
+    /// `sync lab` reconciles: lists the organisation and records what exists, reading no HEAD
+    /// (rec_…). `sync lab --heads` then reads the HEAD of every repository the reconcile left
+    /// active, as one run (syn_…). `sync lab --heads --topic node` reads only the HEADs the
+    /// selector chooses in the inventory the reconcile recorded, in the same one run: the API
+    /// checks the selector before anything starts, and requests the refresh itself.
     ///
-    /// Each run's id is printed on stderr as it starts. Exits 0 when it succeeded, 1 when it
+    /// The run's id is printed on stderr as it starts. Exits 0 when it succeeded, 1 when it
     /// failed, and 3 when --timeout ran out first: the run goes on, and `repoplane run wait
     /// <id>` picks it up.
     #[command(group(
@@ -73,7 +74,6 @@ enum Command {
             .args(["topic", "name", "archived"])
             .multiple(true)
             .requires("heads")
-            .conflicts_with("detach")
     ))]
     Sync {
         /// The connection, by name or id.
@@ -85,11 +85,10 @@ enum Command {
         /// whole.
         #[command(flatten)]
         select: SelectArgs,
-        /// Print the run's id and return without waiting. Not with a selector, whose refresh
-        /// starts only after the reconcile has succeeded.
+        /// Print the run's id and return without waiting; `repoplane run wait <id>` waits.
         #[arg(long = "async", id = "detach")]
         detach: bool,
-        /// How long to wait, for every run the command starts.
+        /// How long to wait.
         #[arg(long, default_value = "60m", value_parser = parse_duration)]
         timeout: Duration,
     },
@@ -338,20 +337,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 print(out, render::reconcile(&r), &r)?;
                 return Ok(exit_for(r.status, wait));
             }
-            if select == Selector::default() {
-                let r = api.sync(&connection).await?;
-                let id = r.id.to_string();
-                started(&id);
-                let r = if wait {
-                    let ask = |w| api.sync_status(&id, w);
-                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
-                } else {
-                    r
-                };
-                print(out, render::sync(&r), &r)?;
-                return Ok(exit_for(r.status, wait));
-            }
-            return targeted_sync(&api, out, &resume, &connection, &select, deadline).await;
+            let r = api.sync(&connection, &select).await?;
+            let id = r.id.to_string();
+            started(&id);
+            let r = if wait {
+                let ask = |w| api.sync_status(&id, w);
+                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
+            } else {
+                r
+            };
+            print(out, render::sync(&r), &r)?;
+            return Ok(exit_for(r.status, wait));
         }
         Command::Run(RunCmd::Show { id, wait, timeout }) => {
             let deadline = wait.then(|| Deadline::after(timeout));
@@ -468,62 +464,6 @@ fn exit_for(status: RunStatus, waited: bool) -> ExitCode {
         s if waited && !s.is_terminal() => ExitCode::from(3),
         _ => ExitCode::SUCCESS,
     }
-}
-
-/// `sync --heads` with a selector: a reconcile, waited for, then a refresh of the HEADs the
-/// selector chooses in the inventory it recorded. Two runs; the second starts only if the first
-/// succeeded, under the same deadline.
-async fn targeted_sync(
-    api: &Client,
-    out: Output,
-    resume: &Resume,
-    connection: &str,
-    select: &Selector,
-    deadline: Deadline,
-) -> anyhow::Result<ExitCode> {
-    let r = api.reconcile(connection).await?;
-    let id = r.id.to_string();
-    started(&id);
-    let ask = |w| api.reconcile_status(&id, w);
-    let reconcile = wait_until(&id, deadline, resume, ask, |r| r.status).await?;
-    let head_refresh = if reconcile.status == RunStatus::Succeeded {
-        let h = api.refresh_heads(connection, select).await?;
-        let id = h.id.to_string();
-        started(&id);
-        let ask = |w| api.head_refresh_status(&id, w);
-        Some(wait_until(&id, deadline, resume, ask, |r| r.status).await?)
-    } else {
-        eprintln!(
-            "repoplane: the reconcile {}: no HEAD was read",
-            reconcile.status.as_str()
-        );
-        None
-    };
-    let mut table = render::reconcile(&reconcile);
-    if let Some(h) = &head_refresh {
-        table.push('\n');
-        table.push_str(&render::head_refresh(connection, h));
-    }
-    let code = match &head_refresh {
-        Some(h) => exit_for(h.status, true),
-        None => exit_for(reconcile.status, true),
-    };
-    print(
-        out,
-        table,
-        &TargetedSync {
-            reconcile,
-            head_refresh,
-        },
-    )?;
-    Ok(code)
-}
-
-/// What `sync --heads` with a selector prints as JSON: its two runs, as a sync shows its own.
-#[derive(serde::Serialize)]
-struct TargetedSync {
-    reconcile: repoplane_proto::api::Reconcile,
-    head_refresh: Option<repoplane_proto::api::HeadRefresh>,
 }
 
 /// Says on stderr, before any wait, which run a command started: the id to pick it up again
@@ -929,8 +869,7 @@ mod tests {
         );
     }
 
-    /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads, and its
-    /// refresh starts after the reconcile, so it cannot be --async.
+    /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads.
     #[test]
     fn sync_modes_parse() {
         let parse = |args: &[&str]| {
@@ -965,8 +904,8 @@ mod tests {
         assert!(parse(&["lab", "--name", "*-api"]).is_err());
         assert!(parse(&["lab", "--archived", "true"]).is_err());
         assert!(
-            parse(&["lab", "--heads", "--topic", "node", "--async"]).is_err(),
-            "a targeted sync waits"
+            parse(&["lab", "--heads", "--topic", "node", "--async"]).is_ok(),
+            "a targeted sync is one run, which need not be waited for"
         );
         assert!(parse(&["lab", "--async"]).is_ok());
         assert!(
