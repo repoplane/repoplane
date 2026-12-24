@@ -103,10 +103,10 @@ read early in a long refresh is as old as its read. The read time is the worker'
 worker running ahead shows HEADs younger than they are, down to `0s`. A HEAD recorded before
 workers gave their read time ages from when it was recorded.
 
-**Selectors** choose repositories from the inventory, for `repo list` and `repo refresh-heads`
-(and later for check rules): `--topic node` (repeat for any of several), `--name '*-starter'`
-(the last path segment, `*` for any characters, no `/`) and `--archived false`, combined with
-AND. A forge that cannot answer, such as Azure DevOps for a topic, leaves a repository neither
+**Selectors** choose repositories from the inventory, for `repo list`, `repo refresh-heads`
+and `sync --heads` (and later for check rules): `--topic node` (repeat for any of several),
+`--name '*-starter'` (the last path segment, `*` for any characters, no `/`) and
+`--archived false`, combined with AND. A forge that cannot answer, such as Azure DevOps for a topic, leaves a repository neither
 selected nor ruled out, and `repo list` says how many it left out and why
 ([ADR 0015](docs/adr/0015-selectors-choose-repositories-from-the-inventory.md)).
 
@@ -200,7 +200,7 @@ target/debug/repoplane status
 ```
 
 Each run is visible in the Temporal UI at <http://localhost:8233>, its workflow id being the run's
-id (`rec_…`, `hrf_…`).
+id (`rec_…`, `hrf_…`, `syn_…`).
 
 ## Secrets are named, never written
 
