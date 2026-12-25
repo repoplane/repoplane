@@ -10,7 +10,7 @@ use repoplane_proto::api::{
 };
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use repoplane_proto::inventory::{ObservedHead, RepoSnapshot, UnreadKind};
-use repoplane_store::{RepoFilter, Store};
+use repoplane_store::{RepoFilter, Store, StoreError};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -39,6 +39,7 @@ async fn runs() {
     a_connection_counts_the_heads_of_its_active_repositories(&store).await;
     a_repository_unavailable_to_every_token_leaves_a_refresh_partial(&store).await;
     disabled_repositories_recorded_as_empty_were_never_read(&store).await;
+    a_nul_character_is_the_callers_mistake(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -1024,4 +1025,35 @@ async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
     };
     assert!(store.check_sync(&c, &slash).is_err());
     assert!(store.check_sync(&ado, &Selector::default()).is_ok());
+}
+
+/// Postgres refuses NUL in text and in jsonb: the store says the input is invalid, so the API
+/// answers 400, not 500.
+async fn a_nul_character_is_the_callers_mistake(store: &Store) {
+    fn invalid<T>(r: repoplane_store::Result<T>) {
+        match r {
+            Err(StoreError::Invalid(m)) => assert!(m.contains("NUL"), "{m}"),
+            Err(e) => panic!("expected Invalid, got {e:?}"),
+            Ok(_) => panic!("expected Invalid, got Ok"),
+        }
+    }
+    let c = connection(store, "nul").await;
+    let nul = Selector {
+        topic: vec!["no\0de".into()],
+        ..Selector::default()
+    };
+    invalid(store.connection("l\0ab").await);
+    invalid(
+        store
+            .repositories(&RepoFilter {
+                connection: Some(c.id),
+                select: nul.clone(),
+                limit: 100,
+                ..RepoFilter::default()
+            })
+            .await,
+    );
+    invalid(store.request_head_refresh(&c, &nul).await);
+    let (r, _) = store.request_reconcile(&c).await.unwrap();
+    invalid(store.create_sync(&c, r.id, &nul).await);
 }

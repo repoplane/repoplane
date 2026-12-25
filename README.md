@@ -62,8 +62,8 @@ CONNECTION   FORGE     INVENTORY   REPOS   OBSERVED   NEVER READ   OLDEST HEAD
 lab          forgejo   5m          6       6          0            4m
 ```
 
-`repoplane sync` is the everyday command, and waits for what it starts (`--async` prints the
-run's id and returns):
+`repoplane sync` is the everyday command. Like `repo refresh-heads`, it waits for what it starts
+(`--async` prints the run's id and returns):
 
 - **`sync lab`** reconciles: it records *what exists*. *Discovered* is what the forge listed.
   *Recorded* is what changed in the inventory, so a second run with nothing changed records 0.
@@ -127,24 +127,27 @@ $ repoplane run wait syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # waits for the reconcile
 ```
 
 **Coverage** is reported, never assumed: a run that succeeded is not complete coverage by
-itself. With `-o json`, `repo list` and `repo refresh-heads` print
+itself. With `-o json`, `repo list`, `repo refresh-heads` and `sync --heads` print
 `{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`, a row
-per connection with its counts and one status:
+per connection with its counts and one status (a sync's row is its refresh's once the sync has
+ended, and `pending` until then):
 
 | Status        | Meaning |
 |---------------|---------|
 | `complete`    | Everything the selector chose, nothing it could not decide; for a refresh, every target's HEAD observed. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
 | `partial`     | Repositories the selector could not decide (`unselected`), or targets whose HEAD the refresh did not observe: `unread` (the forge refused the token) or `unobserved` (read but not recorded: the default branch changed, the repository went inaccessible, or a later read was recorded first). |
 | `skipped`     | A forge without the selector's capability (topics), in a refresh across connections. |
-| `failed`      | The refresh could not be started, or failed. |
+| `failed`      | The refresh could not be started, or failed (for a sync, its reconcile too). |
 | `pending`     | The refresh has not finished. |
 | `unavailable` | The refresh started, but its status could not be read; the warning gives the `run wait` that picks it up. |
 | `unknown`     | The connection was never reconciled: its inventory is not known. |
 
 A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one
 read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
-reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all, `complete` is false. The
-warnings are the lines the command also prints on stderr. Exit codes, the first that applies:
+reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all,
+`complete` is false. The warnings are the lines the command also prints on stderr. A command
+whose wait cannot read a run's status still prints the run as last seen, says on stderr which
+`run wait` picks it up, and exits 1. Exit codes, the first that applies:
 
 | Exit | When |
 |------|------|
@@ -156,7 +159,8 @@ warnings are the lines the command also prints on stderr. Exit codes, the first 
 In CI:
 
 ```console
-$ repoplane repo refresh-heads --topic node --wait --require-complete -o json
+$ repoplane repo refresh-heads --topic node --require-complete -o json
+$ repoplane sync lab --heads --topic node --require-complete -o json
 ```
 
 **Versions.** The CLI and the API are released together and must be the same version: the API

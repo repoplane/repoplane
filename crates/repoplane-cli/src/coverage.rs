@@ -15,11 +15,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{Connection, HeadRefresh, Repository, RunStatus, Unselected};
+use repoplane_proto::api::{Connection, HeadRefresh, Repository, RunStatus, Sync, Unselected};
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use serde::Serialize;
 
-/// What `-o json` prints for `repo list` and `repo refresh-heads`.
+/// What `-o json` prints for `repo list`, `repo refresh-heads` and `sync --heads`.
 #[derive(Debug, Serialize)]
 pub struct Report<T, C> {
     pub items: Vec<T>,
@@ -350,6 +350,71 @@ pub fn refresh(asked: Vec<(Connection, Asked)>) -> Report<HeadRefresh, RefreshCo
         rows.push(row);
     }
     Report::new(items, rows, warnings)
+}
+
+/// `sync --heads`: one connection, its row from the sync's refresh once the sync has ended.
+/// A sync still going is `pending` whatever its refresh says, as `finish_sync` has not run;
+/// one that failed is `failed`, its reconcile or its refresh being the reason. `lost` is the
+/// error and the resume command when its status could not be read while waiting.
+pub fn sync(
+    mut c: Connection,
+    s: Sync,
+    waited: bool,
+    lost: Option<(String, String)>,
+) -> Report<Sync, RefreshCoverage> {
+    // The connection was read before the sync: its reconcile, once it succeeded, is the
+    // connection's latest.
+    if s.reconcile.status == RunStatus::Succeeded {
+        c.last_reconciled_at = s.reconcile.finished_at.or(c.last_reconciled_at);
+    }
+    let row = |status: Status, reason: String| RefreshCoverage {
+        connection: c.name.clone(),
+        forge: c.forge,
+        status,
+        run: s.head_refresh.as_ref().map(|r| r.id),
+        targeted: s.head_refresh.as_ref().map(|r| r.targeted),
+        observed: None,
+        unread: None,
+        unobserved: None,
+        unselected: s.head_refresh.as_ref().and_then(|r| r.unselected),
+        reason: Some(reason),
+    };
+    let (rows, warnings) = match (&lost, s.status, &s.head_refresh) {
+        (Some((e, resume)), _, _) => (
+            vec![row(Status::Unavailable, e.clone())],
+            vec![format!(
+                "{}: could not read the status of {}: {e}; `{resume}` picks it up",
+                c.name, s.id
+            )],
+        ),
+        (None, RunStatus::Succeeded, Some(r)) => {
+            let r = refresh(vec![(c.clone(), Asked::Run(Box::new(r.clone()), waited))]);
+            (r.summary.connections, r.warnings)
+        }
+        (None, RunStatus::Failed, _) => {
+            let e = s.error.clone().unwrap_or_else(|| "failed".into());
+            (
+                vec![row(Status::Failed, e.clone())],
+                vec![format!("{} failed: {e}", s.id)],
+            )
+        }
+        (None, RunStatus::Succeeded, None) => (
+            vec![row(
+                Status::Unknown,
+                "the sync recorded no head refresh".into(),
+            )],
+            vec![format!("{} recorded no head refresh", s.id)],
+        ),
+        (None, st, _) => (
+            vec![row(Status::Pending, format!("{} {}", s.id, st.as_str()))],
+            if waited {
+                vec![format!("{} not finished", s.id)]
+            } else {
+                Vec::new()
+            },
+        ),
+    };
+    Report::new(vec![s], rows, warnings)
 }
 
 #[cfg(test)]
@@ -684,5 +749,106 @@ mod tests {
         assert_eq!(r.summary.connections[0].listed, Some(0));
         let r = refresh(vec![(empty.clone(), succeeded(&empty, 0, 0, 0))]);
         assert!(r.complete());
+    }
+
+    fn a_sync(c: &Connection, status: RunStatus, refresh: Option<HeadRefresh>) -> Sync {
+        use repoplane_proto::api::{Reconcile, Selector};
+        use repoplane_proto::id::{ReconcileId, SyncId};
+        let reconciled = status == RunStatus::Succeeded || refresh.is_some();
+        Sync {
+            id: SyncId::new(),
+            connection_id: c.id,
+            status,
+            error: (status == RunStatus::Failed).then(|| "the reconcile failed: 502".into()),
+            selector: Selector::default(),
+            reconcile: Reconcile {
+                id: ReconcileId::new(),
+                connection_id: c.id,
+                status: if reconciled {
+                    RunStatus::Succeeded
+                } else {
+                    status
+                },
+                discovered: 5,
+                recorded: 5,
+                inaccessible: 0,
+                error: None,
+                requested_at: Utc::now(),
+                started_at: None,
+                finished_at: reconciled.then(Utc::now),
+            },
+            head_refresh: refresh,
+            requested_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    /// A sync's coverage is its refresh's once it has ended: complete when every HEAD was
+    /// observed, partial with one unread; a connection first reconciled by this sync is known.
+    #[test]
+    fn a_sync_is_covered_by_its_refresh() {
+        let mut lab = conn("lab", ForgeKind::Forgejo);
+        lab.last_reconciled_at = None;
+        let all = a_sync(
+            &lab,
+            RunStatus::Succeeded,
+            Some(run(&lab, RunStatus::Succeeded, 5, 0)),
+        );
+        let r = sync(lab.clone(), all, true, None);
+        assert!(r.complete(), "{:?}", r.warnings);
+        assert_eq!(r.exit(true, true), Exit::Ok);
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(json["summary"]["connections"][0]["targeted"], 5);
+
+        let one_unread = a_sync(
+            &lab,
+            RunStatus::Succeeded,
+            Some(run(&lab, RunStatus::Succeeded, 5, 1)),
+        );
+        let r = sync(lab, one_unread, true, None);
+        assert_eq!(r.summary.connections[0].status, Status::Partial);
+        assert_eq!(r.exit(true, false), Exit::Ok);
+        assert_eq!(r.exit(true, true), Exit::Incomplete);
+    }
+
+    /// A sync still going is pending even when its refresh has ended; one that failed in its
+    /// reconcile has no refresh; one whose status was lost is unavailable. None is complete.
+    #[test]
+    fn a_sync_not_ended_or_failed_is_not_complete() {
+        let lab = conn("lab", ForgeKind::Forgejo);
+        let finishing = a_sync(
+            &lab,
+            RunStatus::Running,
+            Some(run(&lab, RunStatus::Succeeded, 5, 0)),
+        );
+        let r = sync(lab.clone(), finishing.clone(), true, None);
+        assert_eq!(r.summary.connections[0].status, Status::Pending);
+        assert_eq!(r.exit(true, true), Exit::Unfinished);
+        let r = sync(lab.clone(), finishing.clone(), false, None);
+        assert_eq!(r.exit(false, false), Exit::Ok);
+
+        let failed = a_sync(&lab, RunStatus::Failed, None);
+        let r = sync(lab.clone(), failed, true, None);
+        let row = &r.summary.connections[0];
+        assert_eq!(
+            (row.status, row.run, row.targeted),
+            (Status::Failed, None, None)
+        );
+        assert_eq!(r.exit(true, false), Exit::Failed);
+
+        let lost = Some((
+            "the API answered 502".to_string(),
+            "repoplane run wait x".to_string(),
+        ));
+        let r = sync(lab, finishing, true, lost);
+        assert_eq!(r.summary.connections[0].status, Status::Unavailable);
+        assert!(
+            r.warnings[0].contains("repoplane run wait x"),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.exit(true, false), Exit::Failed);
     }
 }

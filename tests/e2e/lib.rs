@@ -793,7 +793,6 @@ impl Stack {
             "refresh-heads",
             "--connection",
             connection,
-            "--wait",
             "--timeout",
             "20m",
         ];
