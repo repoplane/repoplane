@@ -40,6 +40,7 @@ async fn runs() {
     a_repository_unavailable_to_every_token_leaves_a_refresh_partial(&store).await;
     disabled_repositories_recorded_as_empty_were_never_read(&store).await;
     a_nul_character_is_the_callers_mistake(&store).await;
+    a_refresh_remembers_whether_the_inventory_was_known(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -1089,4 +1090,33 @@ async fn runs_of(store: &Store, c: &Connection) -> (i64, i64, i64) {
     .fetch_one(store.pool())
     .await
     .unwrap()
+}
+
+/// A refresh asked before the first reconcile chose from no inventory, and says so for good: a
+/// later reconcile does not change what that refresh covered. It names its connection.
+async fn a_refresh_remembers_whether_the_inventory_was_known(store: &Store) {
+    let c = connection(store, "blind").await;
+    let blind = store
+        .request_head_refresh(&c, &Selector::default())
+        .await
+        .unwrap();
+    assert_eq!((blind.targeted, blind.inventory_known), (0, Some(false)));
+    assert_eq!(
+        (blind.connection_name.as_str(), blind.forge),
+        ("blind", ForgeKind::Forgejo)
+    );
+    reconcile(store, &c, &[repo("1", "main", &[])]).await;
+    let again = store.head_refresh(blind.id).await.unwrap();
+    assert_eq!(again.inventory_known, Some(false));
+    let seeing = store
+        .request_head_refresh(&c, &Selector::default())
+        .await
+        .unwrap();
+    assert_eq!((seeing.targeted, seeing.inventory_known), (1, Some(true)));
+    let nothing = Selector {
+        name: Some("none-*".into()),
+        ..Selector::default()
+    };
+    let empty = store.request_head_refresh(&c, &nothing).await.unwrap();
+    assert_eq!((empty.targeted, empty.inventory_known), (0, Some(true)));
 }

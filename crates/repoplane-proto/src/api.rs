@@ -239,6 +239,9 @@ pub struct Unselected {
 pub struct HeadRefresh {
     pub id: HeadRefreshId,
     pub connection_id: ConnectionId,
+    /// The connection's name and forge, so the run can be shown without asking for it.
+    pub connection_name: String,
+    pub forge: ForgeKind,
     pub status: RunStatus,
     /// Repositories the refresh was asked to read.
     pub targeted: i64,
@@ -262,6 +265,10 @@ pub struct HeadRefresh {
     /// Why, when `unselected` is more than 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unselected_reason: Option<String>,
+    /// Whether the connection had been reconciled when the refresh was requested, read with its
+    /// targets: with no inventory there was nothing to choose from. `None` for a refresh from
+    /// before it was recorded that targeted nothing.
+    pub inventory_known: Option<bool>,
     pub error: Option<String>,
     pub requested_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -283,6 +290,9 @@ pub struct UnreadRepository {
 pub struct Sync {
     pub id: SyncId,
     pub connection_id: ConnectionId,
+    /// The connection's name and forge, so the run can be shown without asking for it.
+    pub connection_name: String,
+    pub forge: ForgeKind,
     pub status: RunStatus,
     pub error: Option<String>,
     /// The repositories whose HEADs the sync reads, in the inventory its reconcile recorded;

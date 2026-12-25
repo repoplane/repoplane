@@ -570,6 +570,8 @@ mod tests {
         Sync {
             id: "syn_06G9N0B1C2D3E4F5G6H7J8K9MN".parse().unwrap(),
             connection_id,
+            connection_name: "lab".into(),
+            forge: repoplane_proto::ForgeKind::Forgejo,
             status: RunStatus::Succeeded,
             error: None,
             selector: Default::default(),
@@ -588,6 +590,8 @@ mod tests {
             head_refresh: Some(HeadRefresh {
                 id: "hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS".parse().unwrap(),
                 connection_id,
+                connection_name: "lab".into(),
+                forge: repoplane_proto::ForgeKind::Forgejo,
                 status: RunStatus::Succeeded,
                 targeted: 6,
                 observed: 6,
@@ -596,6 +600,7 @@ mod tests {
                 unread_repositories: Vec::new(),
                 unselected: Some(0),
                 unselected_reason: None,
+                inventory_known: Some(true),
                 error: None,
                 requested_at: now,
                 started_at: None,
@@ -644,6 +649,8 @@ mod tests {
         let mut r = HeadRefresh {
             id: "hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS".parse().unwrap(),
             connection_id: "con_06G9N0A2QPZ3M4X5Y6T7V8W9RS".parse().unwrap(),
+            connection_name: "lab".into(),
+            forge: repoplane_proto::ForgeKind::Github,
             status: RunStatus::Succeeded,
             targeted: 3,
             observed: 2,
@@ -652,6 +659,7 @@ mod tests {
             unread_repositories: Vec::new(),
             unselected: Some(0),
             unselected_reason: None,
+            inventory_known: Some(true),
             error: None,
             requested_at: now,
             started_at: None,

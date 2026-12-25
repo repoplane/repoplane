@@ -144,16 +144,18 @@ refresh's once the sync has ended, and `pending` until then; a sync the API refu
 | `skipped`     | A forge without the selector's capability (topics), in a refresh across connections. |
 | `failed`      | The refresh could not be started, or failed (for a sync, its reconcile too). |
 | `pending`     | The refresh has not finished. |
-| `unavailable` | The refresh started, but its status could not be read; the warning gives the `run wait` that picks it up. |
-| `unknown`     | The connection was never reconciled: its inventory is not known. |
+| `unavailable` | The refresh started, but its status could not be read; the warning gives the `run wait` that picks it up. Or the request to start it got no answer, or a success this CLI cannot read: `submitted` is `null` (it may have started) or `true`, never `false`. |
+| `unknown`     | The connection was never reconciled: its inventory is not known. A refresh says so for good when it was asked before the first reconcile. |
 
 A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one
 read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
 reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all,
 `complete` is false. The warnings are the lines the command also prints on stderr. A command
 whose wait cannot read a run's status still prints the run as it last read it (its row
-`unavailable`), says on stderr which `run wait` picks it up, and exits 1. A write that reached
-the API but got no answer says it may have been done. Exit codes, the first that applies:
+`unavailable`), says on stderr which `run wait` picks it up, and exits 1. A row's `submitted`
+says whether the API took the run: `false` when it refused or was never reached, `null` when a
+request was sent and no answer came. A status read is given up 15 s after the wait it asked
+for, and any other request after 90 s. Exit codes, the first that applies:
 
 | Exit | When |
 |------|------|

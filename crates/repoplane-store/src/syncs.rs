@@ -16,6 +16,8 @@ use crate::{active_reconcile, insert_reconcile};
 struct Row {
     id: Uuid,
     connection_id: Uuid,
+    connection_name: String,
+    forge: String,
     reconcile_id: Uuid,
     head_refresh_id: Option<Uuid>,
     selector: Option<sqlx::types::Json<Selector>>,
@@ -64,9 +66,11 @@ impl Store {
 
     pub async fn sync(&self, id: SyncId) -> Result<Sync> {
         let row: Option<Row> = sqlx::query_as(
-            "select id, connection_id, reconcile_id, head_refresh_id, selector, status, error,
-                    requested_at, started_at, finished_at
-             from syncs where organization_id = $1 and id = $2",
+            "select s.id, s.connection_id, c.name as connection_name, c.forge, s.reconcile_id,
+                    s.head_refresh_id, s.selector, s.status, s.error, s.requested_at,
+                    s.started_at, s.finished_at
+             from syncs s join connections c on c.id = s.connection_id
+             where s.organization_id = $1 and s.id = $2",
         )
         .bind(self.org.uuid())
         .bind(id.uuid())
@@ -83,6 +87,8 @@ impl Store {
         Ok(Sync {
             id: SyncId::from_uuid(row.id),
             connection_id: ConnectionId::from_uuid(row.connection_id),
+            connection_name: row.connection_name,
+            forge: row.forge.parse().map_err(StoreError::Invalid)?,
             status: parse_status(&row.status)?,
             error: row.error,
             selector: row.selector.map(|s| s.0).unwrap_or_default(),

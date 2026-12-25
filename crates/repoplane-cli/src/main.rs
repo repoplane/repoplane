@@ -16,7 +16,7 @@ use repoplane_proto::api::{AuthMode, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
-use crate::coverage::{Asked, SyncAsked};
+use crate::coverage::{Asked, SyncAsked, Uncertain, Who};
 
 #[derive(Parser)]
 #[command(
@@ -383,9 +383,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         SyncAsked::Run(Box::new(r), false)
                     }
                 }
-                Err(e) => SyncAsked::Refused(format!("{e:#}")),
+                Err(e) => match not_started(&e) {
+                    Ok(why) => SyncAsked::Refused(why),
+                    Err(u) => SyncAsked::Uncertain(u),
+                },
             };
-            let report = coverage::sync(c, asked);
+            let report = coverage::sync(Who::from(&c), asked);
             warn(&report.warnings);
             let table = report.items.first().map(render::sync).unwrap_or_default();
             print(out, table, &report)?;
@@ -431,7 +434,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             for c in connections {
                 if !select.topic.is_empty() && !c.forge.caps().topics && !named {
                     let why = format!("{} has no repository topics", c.forge);
-                    asked.push((c, Asked::Skipped(why)));
+                    asked.push((Who::from(&c), Asked::Skipped(why)));
                     continue;
                 }
                 let a = match api.refresh_heads(&c.id.to_string(), &select).await {
@@ -439,9 +442,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         started(&r.id.to_string());
                         Asked::Run(Box::new(r), wait)
                     }
-                    Err(e) => Asked::Refused(format!("{e:#}")),
+                    Err(e) => match not_started(&e) {
+                        Ok(why) => Asked::Refused(why),
+                        Err(u) => Asked::Uncertain(u),
+                    },
                 };
-                asked.push((c, a));
+                asked.push((Who::from(&c), a));
             }
             if wait {
                 // One deadline for all of them: --timeout bounds the command, not each refresh.
@@ -462,8 +468,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     }
                 }
             }
-            let names: std::collections::HashMap<_, _> =
-                asked.iter().map(|(c, _)| (c.id, c.name.clone())).collect();
             let report = coverage::refresh(asked);
             warn(&report.warnings);
             let mut table = String::new();
@@ -471,7 +475,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 if !table.is_empty() {
                     table.push('\n');
                 }
-                table.push_str(&render::head_refresh(&names[&r.connection_id], r));
+                table.push_str(&render::head_refresh(&r.connection_name, r));
             }
             print(out, table, &report)?;
             return Ok(exit(report.exit(wait, require_complete)));
@@ -561,8 +565,9 @@ async fn show_run(
         RunKind::HeadRefresh => {
             let ask = |w| api.head_refresh_status(id, w);
             let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
-            let c = api.connection(&r.connection_id.to_string()).await?;
-            let name = c.name.clone();
+            // The run names its connection: nothing else is asked, so nothing else can fail.
+            let c = Who::from(&r);
+            let name = r.connection_name.clone();
             let a = match lost {
                 None => Asked::Run(Box::new(r), waited),
                 Some(e) => Asked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id)),
@@ -580,7 +585,7 @@ async fn show_run(
         RunKind::Sync => {
             let ask = |w| api.sync_status(id, w);
             let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
-            let c = api.connection(&r.connection_id.to_string()).await?;
+            let c = Who::from(&r);
             let a = match lost {
                 None => SyncAsked::Run(Box::new(r), waited),
                 Some(e) => {
@@ -662,6 +667,10 @@ where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
+    // A run already ended is not asked about again.
+    if status(&last).is_terminal() {
+        return Ok(last);
+    }
     loop {
         let left = deadline.left();
         // The API waits in whole seconds, at most 30 per ask. Under a second left is the
@@ -761,6 +770,23 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+/// A request to start a run that failed: `Ok` with why when nothing was started (the API
+/// refused, or was never reached), `Err` when it may have been, or was.
+fn not_started(e: &anyhow::Error) -> Result<String, Uncertain> {
+    let reason = format!("{e:#}");
+    match client::outcome(e) {
+        client::Outcome::Refused | client::Outcome::NotSent => Ok(reason),
+        client::Outcome::Unknown => Err(Uncertain {
+            reason,
+            accepted: false,
+        }),
+        client::Outcome::Accepted => Err(Uncertain {
+            reason,
+            accepted: true,
+        }),
+    }
+}
+
 /// Says on stderr that a run's status could not be read while waiting, and how to pick it up.
 fn lost_status(id: &str, e: &anyhow::Error, resume: &Resume) {
     eprintln!(
@@ -852,6 +878,22 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(lost.last, RunStatus::Queued);
+    }
+
+    /// A run already ended when the wait begins is not asked about again.
+    #[tokio::test]
+    async fn an_ended_run_is_not_asked_again() {
+        let r = wait_until(
+            "hrf_x",
+            Deadline::after(Duration::from_secs(60)),
+            &Resume::new(None, None),
+            |_| async { Err::<RunStatus, _>(anyhow::anyhow!("asked")) },
+            |s| *s,
+            RunStatus::Succeeded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, RunStatus::Succeeded);
     }
 
     /// A command given --require-complete says to pick it up with it.
