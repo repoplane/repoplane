@@ -103,11 +103,14 @@ read early in a long refresh is as old as its read. The read time is the worker'
 worker running ahead shows HEADs younger than they are, down to `0s`. A HEAD recorded before
 workers gave their read time ages from when it was recorded.
 
-**Selectors** choose repositories from the inventory, for `repo list` and `repo refresh-heads`
-(and later for check rules): `--topic node` (repeat for any of several), `--name '*-starter'`
-(the last path segment, `*` for any characters, no `/`) and `--archived false`, combined with
-AND. A forge that cannot answer, such as Azure DevOps for a topic, leaves a repository neither
-selected nor ruled out, and `repo list` says how many it left out and why
+**Selectors** choose repositories from the inventory, for `repo list`, `repo refresh-heads`
+and `sync --heads` (and later for check rules): `--topic node` (repeat for any of several),
+`--name '*-starter'` (the last path segment, `*` for any characters, no `/`) and
+`--archived false`, combined with AND. A selector a forge cannot answer, such as a topic on
+Azure DevOps, is refused before anything starts when the command names that connection
+(`--connection ado`, or `sync ado`). Across connections, `repo list` leaves the repositories it
+cannot decide neither selected nor ruled out, and says how many and why; `repo refresh-heads`
+skips the connection and reports it `skipped`
 ([ADR 0015](docs/adr/0015-selectors-choose-repositories-from-the-inventory.md)).
 
 **Runs** outlive the command that starts them. Each command prints the id of the run it
@@ -115,6 +118,13 @@ started on stderr before it waits, so a wait cut short by `--timeout` (exit 3; t
 on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
 `repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
 (`syn_…`). A wait exits 0 when the run succeeded and 1 when it failed.
+
+```console
+$ repoplane sync lab --heads --topic node --async    # returns once the sync is started
+repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+$ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # where it is, now
+$ repoplane run wait syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # waits for the reconcile and the refresh
+```
 
 **Coverage** is reported, never assumed: a run that succeeded is not complete coverage by
 itself. With `-o json`, `repo list` and `repo refresh-heads` print
@@ -200,7 +210,8 @@ target/debug/repoplane status
 ```
 
 Each run is visible in the Temporal UI at <http://localhost:8233>, its workflow id being the run's
-id (`rec_…`, `hrf_…`).
+id (`rec_…`, `hrf_…`, `syn_…`). A head refresh with nothing to read (its selector chose no
+repository) is recorded succeeded at once and starts no workflow; `run show` still shows it.
 
 ## Secrets are named, never written
 
