@@ -16,7 +16,7 @@ use repoplane_proto::api::{AuthMode, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
-use crate::coverage::Asked;
+use crate::coverage::{Asked, SyncAsked, Uncertain, Who};
 
 #[derive(Parser)]
 #[command(
@@ -214,14 +214,24 @@ enum RunCmd {
         /// How long --wait waits.
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
+        /// Exit 1 unless the head refresh or sync read every HEAD it chose, as the command that
+        /// started it would have.
+        #[arg(long)]
+        require_complete: bool,
     },
     /// Wait for a run to finish, then show it. Exits 0 if it succeeded, 1 if it failed, and 3 if
     /// it is still going when --timeout runs out; the run goes on either way. Waiting never
     /// starts a run, so a command that timed out is picked up again here, by the id it printed.
+    /// A head refresh or a sync is shown as the command that started it shows it, with its
+    /// coverage.
     Wait {
         id: String,
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
+        /// Exit 1 unless the head refresh or sync read every HEAD it chose, as the command that
+        /// started it would have.
+        #[arg(long)]
+        require_complete: bool,
     },
 }
 
@@ -330,17 +340,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let wait = !detach;
             let deadline = Deadline::after(timeout);
             let select = Selector::from(select);
+            let resume = resume.strict(require_complete);
             if !heads {
                 let r = api.reconcile(&connection).await?;
                 let id = r.id.to_string();
                 started(&id);
-                // A status that cannot be read leaves the run as it was started: it is printed,
-                // with the command that picks it up, and the command fails.
+                // A status that cannot be read leaves the run as last seen: it is printed, with
+                // the command that picks it up, and the command fails.
                 let (r, lost) = if wait {
                     let ask = |w| api.reconcile_status(&id, w);
-                    match wait_until(&id, deadline, &resume, ask, |r| r.status).await {
+                    match wait_until(&id, deadline, &resume, ask, |r| r.status, r).await {
                         Ok(now) => (now, None),
-                        Err(e) => (r, Some(e)),
+                        Err(l) => (l.last, Some(l.error)),
                     }
                 } else {
                     (r, None)
@@ -354,30 +365,53 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             // For the coverage row: the connection's name and forge, asked before the sync.
             let c = api.connection(&connection).await?;
-            let r = api.sync(&connection, &select).await?;
-            let id = r.id.to_string();
-            started(&id);
-            let (r, lost) = if wait {
-                let ask = |w| api.sync_status(&id, w);
-                match wait_until(&id, deadline, &resume, ask, |r| r.status).await {
-                    Ok(now) => (now, None),
-                    Err(e) => (r, Some((format!("{e:#}"), resume.command(&id)))),
+            let asked = match api.sync(&connection, &select).await {
+                Ok(r) => {
+                    let id = r.id.to_string();
+                    started(&id);
+                    if wait {
+                        let ask = |w| api.sync_status(&id, w);
+                        match wait_until(&id, deadline, &resume, ask, |r| r.status, r).await {
+                            Ok(now) => SyncAsked::Run(Box::new(now), true),
+                            Err(l) => SyncAsked::Unavailable(
+                                Box::new(l.last),
+                                format!("{:#}", l.error),
+                                resume.command(&id),
+                            ),
+                        }
+                    } else {
+                        SyncAsked::Run(Box::new(r), false)
+                    }
                 }
-            } else {
-                (r, None)
+                Err(e) => match not_started(&e) {
+                    Ok(why) => SyncAsked::Refused(why),
+                    Err(u) => SyncAsked::Uncertain(u),
+                },
             };
-            let report = coverage::sync(c, r, wait, lost);
+            let report = coverage::sync(Who::from(&c), asked);
             warn(&report.warnings);
-            print(out, render::sync(&report.items[0]), &report)?;
+            let table = report.items.first().map(render::sync).unwrap_or_default();
+            print(out, table, &report)?;
             return Ok(exit(report.exit(wait, require_complete)));
         }
-        Command::Run(RunCmd::Show { id, wait, timeout }) => {
+        Command::Run(RunCmd::Show {
+            id,
+            wait,
+            timeout,
+            require_complete,
+        }) => {
             let deadline = wait.then(|| Deadline::after(timeout));
-            return show_run(&api, out, &resume, &id, deadline).await;
+            let resume = resume.strict(require_complete);
+            return show_run(&api, out, &resume, &id, deadline, require_complete).await;
         }
-        Command::Run(RunCmd::Wait { id, timeout }) => {
+        Command::Run(RunCmd::Wait {
+            id,
+            timeout,
+            require_complete,
+        }) => {
             let deadline = Deadline::after(timeout);
-            return show_run(&api, out, &resume, &id, Some(deadline)).await;
+            let resume = resume.strict(require_complete);
+            return show_run(&api, out, &resume, &id, Some(deadline), require_complete).await;
         }
         Command::Repo(RepoCmd::RefreshHeads {
             connection,
@@ -387,6 +421,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             require_complete,
         }) => {
             let wait = !detach;
+            let resume = resume.strict(require_complete);
             let named = connection.is_some();
             let connections = match connection {
                 Some(c) => vec![api.connection(&c).await?],
@@ -399,7 +434,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             for c in connections {
                 if !select.topic.is_empty() && !c.forge.caps().topics && !named {
                     let why = format!("{} has no repository topics", c.forge);
-                    asked.push((c, Asked::Skipped(why)));
+                    asked.push((Who::from(&c), Asked::Skipped(why)));
                     continue;
                 }
                 let a = match api.refresh_heads(&c.id.to_string(), &select).await {
@@ -407,9 +442,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         started(&r.id.to_string());
                         Asked::Run(Box::new(r), wait)
                     }
-                    Err(e) => Asked::Refused(format!("{e:#}")),
+                    Err(e) => match not_started(&e) {
+                        Ok(why) => Asked::Refused(why),
+                        Err(u) => Asked::Uncertain(u),
+                    },
                 };
-                asked.push((c, a));
+                asked.push((Who::from(&c), a));
             }
             if wait {
                 // One deadline for all of them: --timeout bounds the command, not each refresh.
@@ -420,17 +458,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     let ask = |w| api.head_refresh_status(&id, w);
                     // A status that cannot be read is that connection's, not the command's:
                     // the others are still waited for, under the same deadline.
-                    match wait_until(&id, deadline, &resume, ask, |r| r.status).await {
+                    match wait_until(&id, deadline, &resume, ask, |r| r.status, (**r).clone()).await
+                    {
                         Ok(now) => **r = now,
-                        Err(e) => {
-                            let last = r.clone();
-                            *a = Asked::Unavailable(last, format!("{e:#}"), resume.command(&id));
+                        Err(l) => {
+                            let why = format!("{:#}", l.error);
+                            *a = Asked::Unavailable(Box::new(l.last), why, resume.command(&id));
                         }
                     }
                 }
             }
-            let names: std::collections::HashMap<_, _> =
-                asked.iter().map(|(c, _)| (c.id, c.name.clone())).collect();
             let report = coverage::refresh(asked);
             warn(&report.warnings);
             let mut table = String::new();
@@ -438,7 +475,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 if !table.is_empty() {
                     table.push('\n');
                 }
-                table.push_str(&render::head_refresh(&names[&r.connection_id], r));
+                table.push_str(&render::head_refresh(&r.connection_name, r));
             }
             print(out, table, &report)?;
             return Ok(exit(report.exit(wait, require_complete)));
@@ -496,71 +533,105 @@ fn started(id: &str) {
 }
 
 /// Shows the run `id` names, whatever its kind; with `wait`, once it ends or the wait is up.
+/// A head refresh or a sync is shown as the command that started it shows it: with its
+/// coverage, and under --require-complete, its exit.
 async fn show_run(
     api: &Client,
     out: Output,
     resume: &Resume,
     id: &str,
     wait: Option<Deadline>,
+    require_complete: bool,
 ) -> anyhow::Result<ExitCode> {
-    let status = match RunKind::of(id)? {
+    let waited = wait.is_some();
+    let kind = RunKind::of(id)?;
+    if require_complete && kind == RunKind::Reconcile {
+        anyhow::bail!(
+            "--require-complete is for a head refresh (hrf_…) or a sync (syn_…): a reconcile \
+             reads no HEAD"
+        );
+    }
+    match kind {
         RunKind::Reconcile => {
-            let r = fetch(
-                id,
-                wait,
-                resume,
-                |w| api.reconcile_status(id, w),
-                |r| r.status,
-            )
-            .await?;
+            let ask = |w| api.reconcile_status(id, w);
+            let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
             print(out, render::reconcile(&r), &r)?;
-            r.status
+            if let Some(e) = lost {
+                lost_status(id, &e, resume);
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(exit_for(r.status, waited))
         }
         RunKind::HeadRefresh => {
-            let r = fetch(
-                id,
-                wait,
-                resume,
-                |w| api.head_refresh_status(id, w),
-                |r| r.status,
-            )
-            .await?;
-            // The table names the connection; the run knows only its id.
-            let name = match out {
-                Output::Table => api
-                    .connection(&r.connection_id.to_string())
-                    .await
-                    .map_or_else(|_| r.connection_id.to_string(), |c| c.name),
-                Output::Json => String::new(),
+            let ask = |w| api.head_refresh_status(id, w);
+            let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
+            // The run names its connection: nothing else is asked, so nothing else can fail.
+            let c = Who::from(&r);
+            let name = r.connection_name.clone();
+            let a = match lost {
+                None => Asked::Run(Box::new(r), waited),
+                Some(e) => Asked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id)),
             };
-            print(out, render::head_refresh(&name, &r), &r)?;
-            r.status
+            let report = coverage::refresh(vec![(c, a)]);
+            warn(&report.warnings);
+            let table = report
+                .items
+                .first()
+                .map(|r| render::head_refresh(&name, r))
+                .unwrap_or_default();
+            print(out, table, &report)?;
+            Ok(exit(report.exit(waited, require_complete)))
         }
         RunKind::Sync => {
-            let r = fetch(id, wait, resume, |w| api.sync_status(id, w), |r| r.status).await?;
-            print(out, render::sync(&r), &r)?;
-            r.status
+            let ask = |w| api.sync_status(id, w);
+            let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
+            let c = Who::from(&r);
+            let a = match lost {
+                None => SyncAsked::Run(Box::new(r), waited),
+                Some(e) => {
+                    SyncAsked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id))
+                }
+            };
+            let report = coverage::sync(c, a);
+            warn(&report.warnings);
+            let table = report.items.first().map(render::sync).unwrap_or_default();
+            print(out, table, &report)?;
+            Ok(exit(report.exit(waited, require_complete)))
         }
-    };
-    Ok(exit_for(status, wait.is_some()))
+    }
 }
 
-/// The run's state now, or, given a deadline, once it ends or the deadline passes.
+/// The run's state now, or, given a deadline, once it ends or the deadline passes. A first
+/// read that fails is the command's error: nothing is known of the run. A later one leaves the
+/// run as last seen, with the error.
 async fn fetch<T, F, Fut>(
     id: &str,
     wait: Option<Deadline>,
     resume: &Resume,
     ask: F,
     status: impl Fn(&T) -> RunStatus,
-) -> anyhow::Result<T>
+) -> anyhow::Result<(T, Option<anyhow::Error>)>
 where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
+    let now = ask(None).await?;
     match wait {
-        Some(deadline) => wait_until(id, deadline, resume, ask, status).await,
-        None => ask(None).await,
+        None => Ok((now, None)),
+        Some(_) if status(&now).is_terminal() => Ok((now, None)),
+        Some(deadline) => match wait_until(id, deadline, resume, ask, status, now).await {
+            Ok(r) => Ok((r, None)),
+            Err(l) => Ok((l.last, Some(l.error))),
+        },
     }
+}
+
+/// A wait whose status read failed: the run as last seen (by the ask before, or as it was
+/// started), and the error.
+#[derive(Debug)]
+struct Lost<T> {
+    last: T,
+    error: anyhow::Error,
 }
 
 /// When a command's --timeout runs out. Several waits in one command share one, so the
@@ -582,25 +653,34 @@ impl Deadline {
 }
 
 /// Asks with a long wait, again and again, until the run's status is terminal or the deadline
-/// has passed.
+/// has passed. `last` is the run as already seen (as it was started, or first read); each read
+/// replaces it, so a read that fails gives back the latest one, never an older one.
 async fn wait_until<T, F, Fut>(
     id: &str,
     deadline: Deadline,
     resume: &Resume,
     ask: F,
     status: impl Fn(&T) -> RunStatus,
-) -> anyhow::Result<T>
+    mut last: T,
+) -> Result<T, Lost<T>>
 where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
+    // A run already ended is not asked about again.
+    if status(&last).is_terminal() {
+        return Ok(last);
+    }
     loop {
         let left = deadline.left();
         // The API waits in whole seconds, at most 30 per ask. Under a second left is the
         // deadline: one last look without waiting, so runs past it, one per connection in a
         // refresh, each cost a request and no wait.
         if left < Duration::from_secs(1) {
-            let r = ask(None).await?;
+            let r = match ask(None).await {
+                Ok(r) => r,
+                Err(error) => return Err(Lost { last, error }),
+            };
             let st = status(&r);
             if !st.is_terminal() {
                 eprintln!(
@@ -612,9 +692,10 @@ where
             }
             return Ok(r);
         }
-        let r = ask(Some(left.min(Duration::from_secs(30)))).await?;
-        if status(&r).is_terminal() {
-            return Ok(r);
+        match ask(Some(left.min(Duration::from_secs(30)))).await {
+            Ok(r) if status(&r).is_terminal() => return Ok(r),
+            Ok(r) => last = r,
+            Err(error) => return Err(Lost { last, error }),
         }
     }
 }
@@ -622,8 +703,11 @@ where
 /// The command that picks a run up again: `run wait <id>`, with the --context and --api-url
 /// this command was given, so it asks the same API. An API URL that carries credentials, a
 /// query or a fragment is not repeated: a placeholder stands in for it.
+#[derive(Clone)]
 struct Resume {
     prefix: String,
+    /// The command asked for --require-complete: so does the one that picks it up.
+    strict: bool,
 }
 
 impl Resume {
@@ -641,11 +725,27 @@ impl Resume {
                 "'<the same --api-url>'".to_string()
             });
         }
-        Resume { prefix }
+        Resume {
+            prefix,
+            strict: false,
+        }
+    }
+
+    /// The same, for a command given --require-complete or not.
+    fn strict(&self, strict: bool) -> Resume {
+        Resume {
+            strict,
+            ..self.clone()
+        }
     }
 
     fn command(&self, id: &str) -> String {
-        format!("{} run wait {}", self.prefix, shell_quote(id))
+        let strict = if self.strict {
+            " --require-complete"
+        } else {
+            ""
+        };
+        format!("{} run wait {}{strict}", self.prefix, shell_quote(id))
     }
 }
 
@@ -667,6 +767,23 @@ fn shell_quote(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// A request to start a run that failed: `Ok` with why when nothing was started (the API
+/// refused, or was never reached), `Err` when it may have been, or was.
+fn not_started(e: &anyhow::Error) -> Result<String, Uncertain> {
+    let reason = format!("{e:#}");
+    match client::outcome(e) {
+        client::Outcome::Refused | client::Outcome::NotSent => Ok(reason),
+        client::Outcome::Unknown => Err(Uncertain {
+            reason,
+            accepted: false,
+        }),
+        client::Outcome::Accepted => Err(Uncertain {
+            reason,
+            accepted: true,
+        }),
     }
 }
 
@@ -724,6 +841,72 @@ mod tests {
         assert!(RunKind::of("lab").is_err());
     }
 
+    /// A read that fails gives back the latest run read before it, not the one first given:
+    /// a run seen running is never shown queued again.
+    #[tokio::test]
+    async fn a_lost_status_keeps_the_latest_read() {
+        let answers = std::sync::Mutex::new(vec![
+            Err(anyhow::anyhow!("the API answered 503 Service Unavailable")),
+            Ok(RunStatus::Running),
+            Ok(RunStatus::Running),
+        ]);
+        let lost = wait_until(
+            "syn_x",
+            Deadline::after(Duration::from_secs(60)),
+            &Resume::new(None, None),
+            |_| {
+                let a = answers.lock().unwrap().pop().unwrap();
+                async move { a }
+            },
+            |s| *s,
+            RunStatus::Queued,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(lost.last, RunStatus::Running);
+        assert!(lost.error.to_string().contains("503"));
+
+        // The first read failing gives back the run as it was started.
+        let lost = wait_until(
+            "syn_x",
+            Deadline::after(Duration::from_secs(60)),
+            &Resume::new(None, None),
+            |_| async { Err::<RunStatus, _>(anyhow::anyhow!("refused")) },
+            |s| *s,
+            RunStatus::Queued,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(lost.last, RunStatus::Queued);
+    }
+
+    /// A run already ended when the wait begins is not asked about again.
+    #[tokio::test]
+    async fn an_ended_run_is_not_asked_again() {
+        let r = wait_until(
+            "hrf_x",
+            Deadline::after(Duration::from_secs(60)),
+            &Resume::new(None, None),
+            |_| async { Err::<RunStatus, _>(anyhow::anyhow!("asked")) },
+            |s| *s,
+            RunStatus::Succeeded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, RunStatus::Succeeded);
+    }
+
+    /// A command given --require-complete says to pick it up with it.
+    #[test]
+    fn a_strict_command_resumes_strict() {
+        let r = Resume::new(None, None);
+        assert_eq!(r.command("syn_x"), "repoplane run wait syn_x");
+        assert_eq!(
+            r.strict(true).command("syn_x"),
+            "repoplane run wait syn_x --require-complete"
+        );
+    }
+
     /// A timeout too long to add to now is no deadline, not a panic.
     #[tokio::test]
     async fn a_huge_timeout_does_not_overflow() {
@@ -744,6 +927,7 @@ mod tests {
                 }
             },
             |s| *s,
+            RunStatus::Queued,
         )
         .await
         .unwrap();
@@ -767,6 +951,7 @@ mod tests {
                         async move { Ok(st) }
                     },
                     |s| *s,
+                    RunStatus::Queued,
                 )
                 .await
                 .unwrap();
@@ -805,6 +990,7 @@ mod tests {
                     }
                 },
                 |s| *s,
+                RunStatus::Queued,
             )
             .await
             .unwrap();
@@ -899,6 +1085,8 @@ mod tests {
             assert!(Cli::try_parse_from(argv).is_err(), "{args:?}");
         }
         Cli::try_parse_from(["repoplane", "sync", "lab", "--heads", "--require-complete"]).unwrap();
+        Cli::try_parse_from(["repoplane", "run", "wait", "syn_x", "--require-complete"]).unwrap();
+        Cli::try_parse_from(["repoplane", "run", "show", "hrf_x", "--require-complete"]).unwrap();
     }
 
     /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads.

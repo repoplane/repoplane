@@ -10,11 +10,14 @@ use uuid::Uuid;
 
 use crate::heads::check_selector;
 use crate::{Result, Store, StoreError, parse_status};
+use crate::{active_reconcile, insert_reconcile};
 
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
     connection_id: Uuid,
+    connection_name: String,
+    forge: String,
     reconcile_id: Uuid,
     head_refresh_id: Option<Uuid>,
     selector: Option<sqlx::types::Json<Selector>>,
@@ -26,21 +29,24 @@ struct Row {
 }
 
 impl Store {
-    /// Refuses a selector that cannot choose `connection`'s repositories, as a head refresh
-    /// would: for a sync, before its reconcile is requested.
-    pub fn check_sync(&self, connection: &Connection, select: &Selector) -> Result<()> {
-        check_selector(connection, select).map(|_| ())
-    }
-
-    /// Records a sync over a reconcile just requested for it. Its head refresh will read the
+    /// Requests a sync of `connection`: its reconcile and the sync itself, in one transaction,
+    /// so nothing is left behind when either cannot be recorded. Its head refresh will read the
     /// repositories `select` chooses (all, when it is empty) once the reconcile has succeeded.
-    pub async fn create_sync(
+    /// A selector that cannot choose `connection`'s repositories is refused before anything is
+    /// recorded. With a reconcile of the connection already in flight, nothing is recorded and
+    /// that reconcile is returned instead: the sync would not know when it started.
+    pub async fn request_sync(
         &self,
         connection: &Connection,
-        reconcile: ReconcileId,
         select: &Selector,
-    ) -> Result<Sync> {
+    ) -> Result<std::result::Result<Sync, ReconcileId>> {
         check_selector(connection, select)?;
+        let mut tx = self.pool.begin().await?;
+        if let Some(active) = active_reconcile(&mut tx, connection).await? {
+            tx.commit().await?;
+            return Ok(Err(active));
+        }
+        let reconcile = insert_reconcile(&mut tx, self.org, connection).await?;
         let id = SyncId::new();
         let selector = (!select.is_empty()).then_some(sqlx::types::Json(select));
         sqlx::query(
@@ -52,16 +58,19 @@ impl Store {
         .bind(connection.id.uuid())
         .bind(reconcile.uuid())
         .bind(selector)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        self.sync(id).await
+        tx.commit().await?;
+        Ok(Ok(self.sync(id).await?))
     }
 
     pub async fn sync(&self, id: SyncId) -> Result<Sync> {
         let row: Option<Row> = sqlx::query_as(
-            "select id, connection_id, reconcile_id, head_refresh_id, selector, status, error,
-                    requested_at, started_at, finished_at
-             from syncs where organization_id = $1 and id = $2",
+            "select s.id, s.connection_id, c.name as connection_name, c.forge, s.reconcile_id,
+                    s.head_refresh_id, s.selector, s.status, s.error, s.requested_at,
+                    s.started_at, s.finished_at
+             from syncs s join connections c on c.id = s.connection_id
+             where s.organization_id = $1 and s.id = $2",
         )
         .bind(self.org.uuid())
         .bind(id.uuid())
@@ -78,6 +87,8 @@ impl Store {
         Ok(Sync {
             id: SyncId::from_uuid(row.id),
             connection_id: ConnectionId::from_uuid(row.connection_id),
+            connection_name: row.connection_name,
+            forge: row.forge.parse().map_err(StoreError::Invalid)?,
             status: parse_status(&row.status)?,
             error: row.error,
             selector: row.selector.map(|s| s.0).unwrap_or_default(),

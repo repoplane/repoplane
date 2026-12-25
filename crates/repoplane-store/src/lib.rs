@@ -208,32 +208,12 @@ impl Store {
     /// is true when this call created it.
     pub async fn request_reconcile(&self, connection: &Connection) -> Result<(Reconcile, bool)> {
         let mut tx = self.pool.begin().await?;
-        // Serialise concurrent requests for one connection; the partial unique index backs it.
-        sqlx::query("select id from connections where id = $1 for update")
-            .bind(connection.id.uuid())
-            .execute(&mut *tx)
-            .await?;
-        let active: Option<Uuid> = sqlx::query_scalar(
-            "select id from reconciles where connection_id = $1 and status in ('queued', 'running')",
-        )
-        .bind(connection.id.uuid())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(id) = active {
-            tx.commit().await?;
-            return Ok((self.reconcile(ReconcileId::from_uuid(id)).await?, false));
-        }
-        let rec = ReconcileId::new();
-        sqlx::query(
-            "insert into reconciles (id, organization_id, connection_id, status) values ($1, $2, $3, 'queued')",
-        )
-        .bind(rec.uuid())
-        .bind(self.org.uuid())
-        .bind(connection.id.uuid())
-        .execute(&mut *tx)
-        .await?;
+        let (id, created) = match active_reconcile(&mut tx, connection).await? {
+            Some(active) => (active, false),
+            None => (insert_reconcile(&mut tx, self.org, connection).await?, true),
+        };
         tx.commit().await?;
-        Ok((self.reconcile(rec).await?, true))
+        Ok((self.reconcile(id).await?, created))
     }
 
     pub async fn reconcile(&self, id: ReconcileId) -> Result<Reconcile> {
@@ -249,6 +229,43 @@ impl Store {
         row.ok_or_else(|| StoreError::NotFound(format!("reconcile {id}")))?
             .into_api()
     }
+}
+
+/// Locks `connection` for the rest of `tx`, so concurrent requests for it are serialised (the
+/// partial unique index backs it), and returns its reconcile in flight, if any.
+pub(crate) async fn active_reconcile(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    connection: &Connection,
+) -> Result<Option<ReconcileId>> {
+    sqlx::query("select id from connections where id = $1 for update")
+        .bind(connection.id.uuid())
+        .execute(&mut **tx)
+        .await?;
+    let active: Option<Uuid> = sqlx::query_scalar(
+        "select id from reconciles where connection_id = $1 and status in ('queued', 'running')",
+    )
+    .bind(connection.id.uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(active.map(ReconcileId::from_uuid))
+}
+
+/// A queued reconcile of `connection`, in `tx`: under the lock [`active_reconcile`] took.
+pub(crate) async fn insert_reconcile(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: OrgId,
+    connection: &Connection,
+) -> Result<ReconcileId> {
+    let rec = ReconcileId::new();
+    sqlx::query(
+        "insert into reconciles (id, organization_id, connection_id, status) values ($1, $2, $3, 'queued')",
+    )
+    .bind(rec.uuid())
+    .bind(org.uuid())
+    .bind(connection.id.uuid())
+    .execute(&mut **tx)
+    .await?;
+    Ok(rec)
 }
 
 // --- validation ------------------------------------------------------------------------

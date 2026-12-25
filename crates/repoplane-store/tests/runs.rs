@@ -40,6 +40,7 @@ async fn runs() {
     a_repository_unavailable_to_every_token_leaves_a_refresh_partial(&store).await;
     disabled_repositories_recorded_as_empty_were_never_read(&store).await;
     a_nul_character_is_the_callers_mistake(&store).await;
+    a_refresh_remembers_whether_the_inventory_was_known(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -353,11 +354,10 @@ async fn a_late_failure_does_not_undo_a_success(store: &Store) {
 async fn a_sync_requests_its_refresh_once(store: &Store) {
     let c = connection(store, "sync-once").await;
     reconcile(store, &c, &[repo("1", "main", &[]), repo("2", "main", &[])]).await;
-    let (r, created) = store.request_reconcile(&c).await.unwrap();
-    assert!(created);
     let sync = store
-        .create_sync(&c, r.id, &Selector::default())
+        .request_sync(&c, &Selector::default())
         .await
+        .unwrap()
         .unwrap();
     store.start_sync(sync.id).await.unwrap();
     let first = store.sync_heads(sync.id).await.unwrap();
@@ -373,11 +373,12 @@ async fn a_sync_requests_its_refresh_once(store: &Store) {
 async fn a_failed_sync_fails_the_step_in_flight(store: &Store) {
     let c = connection(store, "sync-fail").await;
     reconcile(store, &c, &[repo("1", "main", &[])]).await;
-    let (r, _) = store.request_reconcile(&c).await.unwrap();
     let sync = store
-        .create_sync(&c, r.id, &Selector::default())
+        .request_sync(&c, &Selector::default())
         .await
+        .unwrap()
         .unwrap();
+    let r = sync.reconcile.clone();
     store.start_sync(sync.id).await.unwrap();
     store.start_reconcile(r.id).await.unwrap();
     store
@@ -983,9 +984,8 @@ async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
         topic: vec!["node".into()],
         ..Selector::default()
     };
-    let (r, created) = store.request_reconcile(&c).await.unwrap();
-    assert!(created);
-    let sync = store.create_sync(&c, r.id, &node).await.unwrap();
+    let sync = store.request_sync(&c, &node).await.unwrap().unwrap();
+    let r = sync.reconcile.clone();
     assert_eq!(sync.selector, node);
     assert_eq!(store.sync(sync.id).await.unwrap().selector, node);
     store.start_sync(sync.id).await.unwrap();
@@ -1015,16 +1015,22 @@ async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
     let h = store.sync(sync.id).await.unwrap().head_refresh.unwrap();
     assert_eq!((h.targeted, h.unselected), (2, Some(0)));
 
-    // Refused before a reconcile is asked for: a topic where the forge has none, a bad name.
+    // Refused before anything is recorded: a topic where the forge has none, a bad name.
     let ado = connection_of(store, "sync-select-ado", ForgeKind::Azuredevops).await;
-    let e = store.check_sync(&ado, &node).unwrap_err().to_string();
+    let e = store
+        .request_sync(&ado, &node)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("no repository topics"), "{e}");
     let slash = Selector {
         name: Some("acme/*".into()),
         ..Selector::default()
     };
-    assert!(store.check_sync(&c, &slash).is_err());
-    assert!(store.check_sync(&ado, &Selector::default()).is_ok());
+    let before = runs_of(store, &c).await;
+    assert!(store.request_sync(&c, &slash).await.is_err());
+    assert_eq!(runs_of(store, &c).await, before);
+    assert_eq!(runs_of(store, &ado).await, (0, 0, 0));
 }
 
 /// Postgres refuses NUL in text and in jsonb: the store says the input is invalid, so the API
@@ -1054,6 +1060,63 @@ async fn a_nul_character_is_the_callers_mistake(store: &Store) {
             .await,
     );
     invalid(store.request_head_refresh(&c, &nul).await);
-    let (r, _) = store.request_reconcile(&c).await.unwrap();
-    invalid(store.create_sync(&c, r.id, &nul).await);
+    invalid(store.request_sync(&c, &nul).await);
+    assert_eq!(
+        runs_of(store, &c).await,
+        (0, 0, 0),
+        "a refused request records nothing"
+    );
+    // Nothing was left in flight: the next sync is recorded at once.
+    let sync = store
+        .request_sync(&c, &Selector::default())
+        .await
+        .unwrap()
+        .expect("no reconcile in flight");
+    assert_eq!(runs_of(store, &c).await, (1, 1, 0));
+    // While its reconcile is in flight, another sync records nothing and names it.
+    let busy = store.request_sync(&c, &Selector::default()).await.unwrap();
+    assert_eq!(busy.err(), Some(sync.reconcile.id));
+    assert_eq!(runs_of(store, &c).await, (1, 1, 0));
+}
+
+/// How many reconciles, syncs and head refreshes `c` has.
+async fn runs_of(store: &Store, c: &Connection) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "select (select count(*) from reconciles where connection_id = $1),
+                (select count(*) from syncs where connection_id = $1),
+                (select count(*) from head_refreshes where connection_id = $1)",
+    )
+    .bind(c.id.uuid())
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+/// A refresh asked before the first reconcile chose from no inventory, and says so for good: a
+/// later reconcile does not change what that refresh covered. It names its connection.
+async fn a_refresh_remembers_whether_the_inventory_was_known(store: &Store) {
+    let c = connection(store, "blind").await;
+    let blind = store
+        .request_head_refresh(&c, &Selector::default())
+        .await
+        .unwrap();
+    assert_eq!((blind.targeted, blind.inventory_known), (0, Some(false)));
+    assert_eq!(
+        (blind.connection_name.as_str(), blind.forge),
+        ("blind", ForgeKind::Forgejo)
+    );
+    reconcile(store, &c, &[repo("1", "main", &[])]).await;
+    let again = store.head_refresh(blind.id).await.unwrap();
+    assert_eq!(again.inventory_known, Some(false));
+    let seeing = store
+        .request_head_refresh(&c, &Selector::default())
+        .await
+        .unwrap();
+    assert_eq!((seeing.targeted, seeing.inventory_known), (1, Some(true)));
+    let nothing = Selector {
+        name: Some("none-*".into()),
+        ..Selector::default()
+    };
+    let empty = store.request_head_refresh(&c, &nothing).await.unwrap();
+    assert_eq!((empty.targeted, empty.inventory_known), (0, Some(true)));
 }

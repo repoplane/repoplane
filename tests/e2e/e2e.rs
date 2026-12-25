@@ -413,7 +413,14 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
     // The refresh keeps the coverage of its own selection: shown again by id, it is the same.
     let id = h.id.to_string();
     for args in [vec!["run", "show", &id], vec!["run", "wait", &id]] {
-        let again: HeadRefresh = s.stack.cli_json(&args).await?;
+        let again = s
+            .stack
+            .cli_json::<Report<HeadRefresh>>(&args)
+            .await?
+            .items
+            .into_iter()
+            .next()
+            .context("run show of a refresh has no item")?;
         anyhow::ensure!(
             (again.targeted, again.unselected) == (h.targeted, h.unselected),
             "{}: targeted {}, unselected {:?}; the refresh said {} and {:?}",
@@ -1055,12 +1062,30 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
     };
     let mut args = vec!["sync", &s.connection, "--heads"];
     args.extend(bad);
-    let refused = s.stack.cli(&args).await;
-    let Err(e) = refused else {
-        anyhow::bail!("sync --heads {bad:?} was accepted");
-    };
-    let e = e.to_string();
-    anyhow::ensure!(!e.contains("started"), "a refused sync started a run: {e}");
+    let before = s.stack.repos(&s.connection, false).await?;
+    let (code, refused, stderr) = s.stack.cli_exit::<Report<Sync>>(&args).await?;
+    let row = &refused.summary.connections[0];
+    anyhow::ensure!(
+        code == Some(1)
+            && refused.items.is_empty()
+            && row["status"] == "failed"
+            && row["run"].is_null()
+            && !stderr.contains("started"),
+        "sync --heads {bad:?}: exit {code:?}, {row} {stderr}"
+    );
+    // Nothing was left behind: a reconcile left queued with no workflow would be joined here
+    // and never end.
+    let (code, next, _) = s
+        .stack
+        .cli_exit::<repoplane_proto::api::Reconcile>(&["sync", &s.connection, "--timeout", "5m"])
+        .await?;
+    anyhow::ensure!(
+        code == Some(0) && next.status.as_str() == "succeeded",
+        "a sync after a refused one: exit {code:?}, {:?} {:?}",
+        next.status,
+        next.error
+    );
+    anyhow::ensure!(before.len() == s.stack.repos(&s.connection, false).await?.len());
     Ok(())
 }
 
@@ -1124,10 +1149,22 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
         stderr.contains(&format!("started {id}")) && stderr.contains(&format!("run wait {id}")),
         "stderr does not name the sync and how to wait for it: {stderr}"
     );
-    let (code, done, _) = s
+    // Picked up as the command that started it shows it: a report, strict if asked.
+    let (code, report, _) = s
         .stack
-        .cli_exit::<Sync>(&["run", "wait", &id, "--timeout", "10m"])
+        .cli_exit::<Report<Sync>>(&["run", "wait", &id, "--timeout", "10m", "--require-complete"])
         .await?;
+    anyhow::ensure!(
+        report.summary.complete && report.summary.connections[0]["run"] == serde_json::json!(id),
+        "run wait --require-complete: {:?} {:?}",
+        report.summary.connections,
+        report.warnings
+    );
+    let done = report
+        .items
+        .into_iter()
+        .next()
+        .context("run wait has no item")?;
     anyhow::ensure!(
         code == Some(0) && done.status.as_str() == "succeeded",
         "run wait: exit {code:?}, status {:?}, error {:?}",
@@ -1170,10 +1207,14 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
         .stack
         .cli_json(&["run", "show", &done.reconcile.id.to_string()])
         .await?;
-    let hrf: HeadRefresh = s
+    let hrf = s
         .stack
-        .cli_json(&["run", "show", &h.id.to_string()])
-        .await?;
+        .cli_json::<Report<HeadRefresh>>(&["run", "show", &h.id.to_string()])
+        .await?
+        .items
+        .into_iter()
+        .next()
+        .context("run show of a refresh has no item")?;
     anyhow::ensure!(
         rec == done.reconcile && hrf.id == h.id && hrf.status.as_str() == "succeeded",
         "run show of the children: reconcile {rec:?}, refresh {hrf:?}"
