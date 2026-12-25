@@ -91,6 +91,10 @@ enum Command {
         /// How long to wait.
         #[arg(long, default_value = "60m", value_parser = parse_duration)]
         timeout: Duration,
+        /// Exit 1 unless the sync's refresh read every HEAD it chose: none unread, unfinished or
+        /// left undecided by the selector (needs --heads). The JSON `summary` says which.
+        #[arg(long, requires = "heads", conflicts_with = "detach")]
+        require_complete: bool,
     },
 }
 
@@ -185,15 +189,16 @@ enum RepoCmd {
         connection: Option<String>,
         #[command(flatten)]
         select: SelectArgs,
-        /// Wait for every refresh to finish, and exit non-zero if one fails.
-        #[arg(long)]
-        wait: bool,
+        /// Print each refresh's id and return without waiting; `repoplane run wait <id>` waits.
+        #[arg(long = "async", id = "detach")]
+        detach: bool,
+        /// How long to wait for every refresh, together.
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
         /// Exit 1 unless every connection's refresh read every HEAD the selector chose: none
         /// skipped, failed, unfinished, unread or left undecided. The JSON `summary` says which,
-        /// per connection.
-        #[arg(long, requires = "wait")]
+        /// per connection. A refresh not waited for cannot be complete.
+        #[arg(long, conflicts_with = "detach")]
         require_complete: bool,
     },
 }
@@ -320,6 +325,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             select,
             detach,
             timeout,
+            require_complete,
         } => {
             let wait = !detach;
             let deadline = Deadline::after(timeout);
@@ -328,26 +334,42 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 let r = api.reconcile(&connection).await?;
                 let id = r.id.to_string();
                 started(&id);
-                let r = if wait {
+                // A status that cannot be read leaves the run as it was started: it is printed,
+                // with the command that picks it up, and the command fails.
+                let (r, lost) = if wait {
                     let ask = |w| api.reconcile_status(&id, w);
-                    wait_until(&id, deadline, &resume, ask, |r| r.status).await?
+                    match wait_until(&id, deadline, &resume, ask, |r| r.status).await {
+                        Ok(now) => (now, None),
+                        Err(e) => (r, Some(e)),
+                    }
                 } else {
-                    r
+                    (r, None)
                 };
                 print(out, render::reconcile(&r), &r)?;
+                if let Some(e) = lost {
+                    lost_status(&id, &e, &resume);
+                    return Ok(ExitCode::FAILURE);
+                }
                 return Ok(exit_for(r.status, wait));
             }
+            // For the coverage row: the connection's name and forge, asked before the sync.
+            let c = api.connection(&connection).await?;
             let r = api.sync(&connection, &select).await?;
             let id = r.id.to_string();
             started(&id);
-            let r = if wait {
+            let (r, lost) = if wait {
                 let ask = |w| api.sync_status(&id, w);
-                wait_until(&id, deadline, &resume, ask, |r| r.status).await?
+                match wait_until(&id, deadline, &resume, ask, |r| r.status).await {
+                    Ok(now) => (now, None),
+                    Err(e) => (r, Some((format!("{e:#}"), resume.command(&id)))),
+                }
             } else {
-                r
+                (r, None)
             };
-            print(out, render::sync(&r), &r)?;
-            return Ok(exit_for(r.status, wait));
+            let report = coverage::sync(c, r, wait, lost);
+            warn(&report.warnings);
+            print(out, render::sync(&report.items[0]), &report)?;
+            return Ok(exit(report.exit(wait, require_complete)));
         }
         Command::Run(RunCmd::Show { id, wait, timeout }) => {
             let deadline = wait.then(|| Deadline::after(timeout));
@@ -360,10 +382,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Repo(RepoCmd::RefreshHeads {
             connection,
             select,
-            wait,
+            detach,
             timeout,
             require_complete,
         }) => {
+            let wait = !detach;
             let named = connection.is_some();
             let connections = match connection {
                 Some(c) => vec![api.connection(&c).await?],
@@ -647,6 +670,14 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+/// Says on stderr that a run's status could not be read while waiting, and how to pick it up.
+fn lost_status(id: &str, e: &anyhow::Error, resume: &Resume) {
+    eprintln!(
+        "repoplane: could not read the status of {id}: {e:#}; `{}` picks it up",
+        resume.command(id)
+    );
+}
+
 /// Each warning on stderr, as the command goes; the JSON carries them too.
 fn warn(warnings: &[String]) {
     for w in warnings {
@@ -843,7 +874,8 @@ mod tests {
         assert!(Cli::try_parse_from(["repoplane", "reconcile", "show", id]).is_err());
     }
 
-    /// A refresh not waited for cannot be complete: --require-complete asks for --wait.
+    /// A refresh not waited for cannot be complete: --require-complete refuses --async, and a
+    /// sync's needs --heads.
     #[test]
     fn require_complete_parses() {
         Cli::try_parse_from([
@@ -855,18 +887,18 @@ mod tests {
             "--require-complete",
         ])
         .unwrap();
-        Cli::try_parse_from([
-            "repoplane",
-            "repo",
-            "refresh-heads",
-            "--wait",
-            "--require-complete",
-        ])
-        .unwrap();
-        assert!(
-            Cli::try_parse_from(["repoplane", "repo", "refresh-heads", "--require-complete"])
-                .is_err()
-        );
+        Cli::try_parse_from(["repoplane", "repo", "refresh-heads", "--require-complete"]).unwrap();
+        let bad: [&[&str]; 4] = [
+            &["repo", "refresh-heads", "--async", "--require-complete"],
+            &["repo", "refresh-heads", "--wait"],
+            &["sync", "lab", "--require-complete"],
+            &["sync", "lab", "--heads", "--async", "--require-complete"],
+        ];
+        for args in bad {
+            let argv = std::iter::once(&"repoplane").chain(args);
+            assert!(Cli::try_parse_from(argv).is_err(), "{args:?}");
+        }
+        Cli::try_parse_from(["repoplane", "sync", "lab", "--heads", "--require-complete"]).unwrap();
     }
 
     /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads.
@@ -959,7 +991,7 @@ mod tests {
             "lab",
             "--topic",
             "node",
-            "--wait",
+            "--async",
         ])
         .unwrap();
     }

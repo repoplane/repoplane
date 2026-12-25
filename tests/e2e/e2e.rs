@@ -696,7 +696,7 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
         // A refresh across connections skips the forge without topics, says so, and is not
         // complete; nothing is started for it.
         for strict in [false, true] {
-            let mut args = vec!["repo", "refresh-heads", "--topic", "node", "--wait"];
+            let mut args = vec!["repo", "refresh-heads", "--topic", "node"];
             if strict {
                 args.push("--require-complete");
             }
@@ -873,10 +873,16 @@ async fn shifting_listing(s: &Suite) -> anyhow::Result<()> {
 /// `sync --heads`: a reconcile, then a head refresh of every active repository, each a run of
 /// its own under the sync.
 async fn sync(s: &Suite) -> anyhow::Result<()> {
-    let r: repoplane_proto::api::Sync = s
+    let report: Report<repoplane_proto::api::Sync> = s
         .stack
         .cli_json(&["sync", &s.connection, "--heads", "--timeout", "20m"])
         .await?;
+    let complete = report.summary.complete;
+    let r = report
+        .items
+        .into_iter()
+        .next()
+        .context("sync -o json has no item")?;
     anyhow::ensure!(
         r.status.as_str() == "succeeded",
         "sync {}: {:?}",
@@ -908,6 +914,11 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
         h.targeted,
         h.observed,
         h.unread
+    );
+    // A disabled repository's HEAD is unread: the sync is partial, not complete.
+    anyhow::ensure!(
+        complete == (unreadable == 0),
+        "sync coverage complete {complete} with {unreadable} unreadable"
     );
     if s.side.sandbox == "local"
         && std::env::var("REPOPLANE_RECORD_HISTORIES").as_deref() == Ok("1")
@@ -980,9 +991,10 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
         .into_iter()
         .map(|r| r.full_name)
         .collect::<std::collections::BTreeSet<_>>();
-    let (code, t, stderr) = s
+    // Every selected HEAD is read, so --require-complete exits 0.
+    let (code, report, stderr) = s
         .stack
-        .cli_exit::<Sync>(&[
+        .cli_exit::<Report<Sync>>(&[
             "sync",
             &s.connection,
             "--heads",
@@ -990,8 +1002,15 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
             &name,
             "--timeout",
             "20m",
+            "--require-complete",
         ])
         .await?;
+    anyhow::ensure!(
+        report.summary.complete,
+        "sync --heads --name {name}: not complete: {:?}",
+        report.warnings
+    );
+    let t = report.items.first().context("sync -o json has no item")?;
     let h = t
         .head_refresh
         .as_ref()
@@ -1072,7 +1091,7 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(true);
     let first = s
         .stack
-        .cli_exit::<Sync>(&[
+        .cli_exit::<Report<Sync>>(&[
             "sync",
             conn,
             "--heads",
@@ -1085,6 +1104,16 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     // Whatever happened, the forge answers again.
     proxy.hold_listings(false);
     let (code, cut, stderr) = first?;
+    let pending = cut.summary.connections.first().map(|c| c["status"].clone());
+    let cut = cut
+        .items
+        .into_iter()
+        .next()
+        .context("sync -o json has no item")?;
+    anyhow::ensure!(
+        pending == Some(serde_json::json!("pending")),
+        "a sync cut short is pending, not {pending:?}"
+    );
     let id = cut.id.to_string();
     anyhow::ensure!(
         code == Some(3) && !cut.status.is_terminal(),
@@ -1469,7 +1498,6 @@ async fn unreadable(s: &Suite) -> anyhow::Result<()> {
         "refresh-heads",
         "--connection",
         conn,
-        "--wait",
         "--timeout",
         "5m",
     ];
@@ -1783,7 +1811,6 @@ async fn archived(s: &Suite) -> anyhow::Result<()> {
             &s.connection,
             "--archived",
             "true",
-            "--wait",
             "--require-complete",
         ])
         .await?;

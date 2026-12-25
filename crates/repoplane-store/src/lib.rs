@@ -55,9 +55,23 @@ pub enum StoreError {
     #[error("schema is at version {have}, this build needs {want}: run `repoplane-api migrate`")]
     Schema { have: i64, want: i64 },
     #[error(transparent)]
-    Db(#[from] sqlx::Error),
+    Db(sqlx::Error),
     #[error(transparent)]
     Migrate(#[from] sqlx::migrate::MigrateError),
+}
+
+impl From<sqlx::Error> for StoreError {
+    /// Postgres refuses a NUL character in text (22021) and in jsonb (22P05): that is the
+    /// caller's input, not a failure of the store. Rust strings are valid UTF-8, so a NUL is
+    /// the only character either can be about.
+    fn from(e: sqlx::Error) -> Self {
+        match &e {
+            sqlx::Error::Database(d) if matches!(d.code().as_deref(), Some("22021" | "22P05")) => {
+                StoreError::Invalid("text cannot contain a NUL character".into())
+            }
+            _ => StoreError::Db(e),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
