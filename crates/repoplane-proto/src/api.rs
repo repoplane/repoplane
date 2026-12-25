@@ -194,6 +194,10 @@ impl Selector {
 
     /// Refuses what no repository could match, so a typo is an error rather than an empty answer.
     pub fn validate(&self) -> Result<(), String> {
+        let nul = |t: &str| t.contains('\0');
+        if self.topic.iter().any(|t| nul(t)) || self.name.as_deref().is_some_and(nul) {
+            return Err("a selector cannot contain a NUL character".into());
+        }
         if self.topic.iter().any(|t| t.trim().is_empty()) {
             return Err("a topic must not be empty".into());
         }
@@ -332,5 +336,11 @@ mod selector_tests {
             ..Selector::default()
         };
         assert!(blank_topic.validate().is_err());
+        assert!(named("a\0b").validate().is_err());
+        let nul_topic = Selector {
+            topic: vec!["no\0de".into()],
+            ..Selector::default()
+        };
+        assert!(nul_topic.validate().unwrap_err().contains("NUL"));
     }
 }

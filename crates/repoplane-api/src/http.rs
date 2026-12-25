@@ -649,22 +649,25 @@ async fn request_sync(
     authorized(&s, &h)?;
     let c = s.store.connection(&key).await?;
     let select = body.map(|Json(b)| b).unwrap_or_default();
-    s.store.check_sync(&c, &select)?;
-    let (mut r, mut created) = s.store.request_reconcile(&c).await?;
-    if !created && settle(&s, Run::Reconcile(r.id), r.requested_at).await {
-        (r, created) = s.store.request_reconcile(&c).await?;
+    // The sync and its reconcile are recorded together, or neither is.
+    let mut asked = s.store.request_sync(&c, &select).await?;
+    if let Err(active) = asked {
+        let requested = s.store.reconcile(active).await?.requested_at;
+        if settle(&s, Run::Reconcile(active), requested).await {
+            asked = s.store.request_sync(&c, &select).await?;
+        }
     }
-    if !created {
-        return Err(ApiError::new(
+    let sync = asked.map_err(|active| {
+        ApiError::new(
             StatusCode::CONFLICT,
             "conflict",
             format!(
-                "a reconcile of {:?} is already running ({}); sync once it has finished",
-                c.name, r.id
+                "a reconcile of {:?} is already running ({active}); sync once it has finished",
+                c.name
             ),
-        ));
-    }
-    let sync = s.store.create_sync(&c, r.id, &select).await?;
+        )
+    })?;
+    let r = &sync.reconcile;
     let started = s
         .temporal
         .start_workflow(

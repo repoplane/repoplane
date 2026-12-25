@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
+use anyhow::bail;
 use repoplane_proto::api::{
     Connection, ConnectionList, CreateConnection, ErrorBody, HeadRefresh, Reconcile,
     RepositoryList, Selector, Sync,
@@ -160,11 +160,16 @@ impl Client {
     async fn send<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> anyhow::Result<T> {
         let req = req.bearer_auth(&self.token).build()?;
         let write = req.method() != reqwest::Method::GET;
-        let resp = self
-            .http
-            .execute(req)
-            .await
-            .with_context(|| format!("reach the API at {}", self.base))?;
+        // A request that never connected was not done. One that did may have been, though no
+        // answer came: a write says so, lest it be repeated blindly.
+        let resp = self.http.execute(req).await.map_err(|e| {
+            let maybe = if write && !e.is_connect() {
+                "; the API may have done what was asked: look before retrying"
+            } else {
+                ""
+            };
+            anyhow::Error::new(e).context(format!("reach the API at {}{maybe}", self.base))
+        })?;
         let status = resp.status();
         if status.is_success() {
             let done = if write {
@@ -263,5 +268,38 @@ mod tests {
         let err = c.connection("lab").await.unwrap_err().to_string();
         assert!(err.contains("same version"), "{err}");
         assert!(!err.contains("did what was asked"), "{err}");
+    }
+
+    /// A write that reached the API but got no answer may have been done; one that never
+    /// connected was not.
+    #[tokio::test]
+    async fn a_write_without_an_answer_may_have_been_done() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                // Read, then hang up without a word.
+            }
+        });
+        let c = Client {
+            http: reqwest::Client::new(),
+            base,
+            token: "t".into(),
+        };
+        let err = format!("{:#}", c.create_connection(&add()).await.unwrap_err());
+        assert!(err.contains("may have done what was asked"), "{err}");
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", closed.local_addr().unwrap());
+        drop(closed);
+        let c = Client {
+            http: reqwest::Client::new(),
+            base,
+            token: "t".into(),
+        };
+        let err = format!("{:#}", c.create_connection(&add()).await.unwrap_err());
+        assert!(!err.contains("may have done"), "{err}");
     }
 }

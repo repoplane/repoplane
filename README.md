@@ -117,7 +117,10 @@ skips the connection and reports it `skipped`
 started on stderr before it waits, so a wait cut short by `--timeout` (exit 3; the run goes
 on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
 `repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
-(`syn_…`). A wait exits 0 when the run succeeded and 1 when it failed.
+(`syn_…`), as the command that started it shows it: a head refresh or a sync with its
+coverage. A wait exits 0 when the run succeeded and 1 when it failed; with `--require-complete`,
+as the command that started it would have. A command given `--require-complete` names the
+`run wait … --require-complete` that picks it up.
 
 ```console
 $ repoplane sync lab --heads --topic node --async    # returns once the sync is started
@@ -129,8 +132,10 @@ $ repoplane run wait syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # waits for the reconcile
 **Coverage** is reported, never assumed: a run that succeeded is not complete coverage by
 itself. With `-o json`, `repo list`, `repo refresh-heads` and `sync --heads` print
 `{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`, a row
-per connection with its counts and one status (a sync's row is its refresh's once the sync has
-ended, and `pending` until then):
+per connection with its counts and one status. A row's `run` is the id to wait on (the refresh,
+or the sync), and `head_refresh` the refresh whose counts it gives. A sync's row is its
+refresh's once the sync has ended, and `pending` until then; a sync the API refused is a
+`failed` row and no item:
 
 | Status        | Meaning |
 |---------------|---------|
@@ -146,8 +151,9 @@ A refresh's `targeted` and `unselected` are counted by the API when it is reques
 read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
 reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all,
 `complete` is false. The warnings are the lines the command also prints on stderr. A command
-whose wait cannot read a run's status still prints the run as last seen, says on stderr which
-`run wait` picks it up, and exits 1. Exit codes, the first that applies:
+whose wait cannot read a run's status still prints the run as it last read it (its row
+`unavailable`), says on stderr which `run wait` picks it up, and exits 1. A write that reached
+the API but got no answer says it may have been done. Exit codes, the first that applies:
 
 | Exit | When |
 |------|------|

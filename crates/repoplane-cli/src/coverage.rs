@@ -73,7 +73,11 @@ pub struct RefreshCoverage {
     pub connection: String,
     pub forge: ForgeKind,
     pub status: Status,
-    pub run: Option<HeadRefreshId>,
+    /// The run that picks this row up again with `run wait`: the refresh, or for `sync --heads`
+    /// the sync, from the moment the API accepted it. `null` when nothing was started.
+    pub run: Option<String>,
+    /// The refresh whose counts these are: for a sync, `null` until its reconcile succeeded.
+    pub head_refresh: Option<HeadRefreshId>,
     pub targeted: Option<i64>,
     pub observed: Option<i64>,
     pub unread: Option<i64>,
@@ -251,6 +255,7 @@ pub fn refresh(asked: Vec<(Connection, Asked)>) -> Report<HeadRefresh, RefreshCo
             forge: c.forge,
             status: Status::Complete,
             run: None,
+            head_refresh: None,
             targeted: None,
             observed: None,
             unread: None,
@@ -275,14 +280,18 @@ pub fn refresh(asked: Vec<(Connection, Asked)>) -> Report<HeadRefresh, RefreshCo
                     c.name, r.id
                 ));
                 row.status = Status::Unavailable;
-                row.run = Some(r.id);
+                row.run = Some(r.id.to_string());
+                row.head_refresh = Some(r.id);
                 // Frozen when the refresh was created: known whatever it has done since.
                 row.targeted = Some(r.targeted);
                 row.unselected = r.unselected;
                 row.reason = Some(e);
+                // The refresh as last seen: the row, not the item, says its status is unknown.
+                items.push(*r);
             }
             Asked::Run(r, waited) => {
-                row.run = Some(r.id);
+                row.run = Some(r.id.to_string());
+                row.head_refresh = Some(r.id);
                 row.targeted = Some(r.targeted);
                 row.unselected = r.unselected;
                 let u = r.unselected;
@@ -352,26 +361,55 @@ pub fn refresh(asked: Vec<(Connection, Asked)>) -> Report<HeadRefresh, RefreshCo
     Report::new(items, rows, warnings)
 }
 
-/// `sync --heads`: one connection, its row from the sync's refresh once the sync has ended.
-/// A sync still going is `pending` whatever its refresh says, as `finish_sync` has not run;
-/// one that failed is `failed`, its reconcile or its refresh being the reason. `lost` is the
-/// error and the resume command when its status could not be read while waiting.
-pub fn sync(
-    mut c: Connection,
-    s: Sync,
-    waited: bool,
-    lost: Option<(String, String)>,
-) -> Report<Sync, RefreshCoverage> {
-    // The connection was read before the sync: its reconcile, once it succeeded, is the
-    // connection's latest.
+/// How asking for a sync went.
+pub enum SyncAsked {
+    /// The API refused it, or could not be reached: nothing to wait for.
+    Refused(String),
+    /// The sync, as last seen; `waited` when the command waited for it.
+    Run(Box<Sync>, bool),
+    /// A sync whose status could not be read while waiting: as it was last seen, the error,
+    /// and the command that picks it up again.
+    Unavailable(Box<Sync>, String, String),
+}
+
+/// `sync --heads`, and `run show`/`run wait` of a sync: one connection, whose row is the sync's
+/// refresh's once the sync has ended. A sync still going is `pending` whatever its refresh
+/// says, as `finish_sync` has not run; one that failed is `failed`, its reconcile or its
+/// refresh being the reason. The row's `run` is the sync's id throughout.
+pub fn sync(mut c: Connection, asked: SyncAsked) -> Report<Sync, RefreshCoverage> {
+    let (s, waited, lost) = match asked {
+        SyncAsked::Refused(e) => {
+            let row = RefreshCoverage {
+                connection: c.name.clone(),
+                forge: c.forge,
+                status: Status::Failed,
+                run: None,
+                head_refresh: None,
+                targeted: None,
+                observed: None,
+                unread: None,
+                unobserved: None,
+                unselected: None,
+                reason: Some(e.clone()),
+            };
+            let warning = format!("no sync for {}: {e}", c.name);
+            return Report::new(Vec::new(), vec![row], vec![warning]);
+        }
+        SyncAsked::Run(s, waited) => (*s, waited, None),
+        SyncAsked::Unavailable(s, e, resume) => (*s, true, Some((e, resume))),
+    };
+    // The connection may have been read before the sync: its reconcile, once it succeeded, is
+    // the connection's latest.
     if s.reconcile.status == RunStatus::Succeeded {
         c.last_reconciled_at = s.reconcile.finished_at.or(c.last_reconciled_at);
     }
+    let refresh_id = s.head_refresh.as_ref().map(|r| r.id);
     let row = |status: Status, reason: String| RefreshCoverage {
         connection: c.name.clone(),
         forge: c.forge,
         status,
-        run: s.head_refresh.as_ref().map(|r| r.id),
+        run: Some(s.id.to_string()),
+        head_refresh: refresh_id,
         targeted: s.head_refresh.as_ref().map(|r| r.targeted),
         observed: None,
         unread: None,
@@ -388,7 +426,10 @@ pub fn sync(
             )],
         ),
         (None, RunStatus::Succeeded, Some(r)) => {
-            let r = refresh(vec![(c.clone(), Asked::Run(Box::new(r.clone()), waited))]);
+            let mut r = refresh(vec![(c.clone(), Asked::Run(Box::new(r.clone()), waited))]);
+            for row in &mut r.summary.connections {
+                row.run = Some(s.id.to_string());
+            }
             (r.summary.connections, r.warnings)
         }
         (None, RunStatus::Failed, _) => {
@@ -674,7 +715,10 @@ mod tests {
             (ado.clone(), succeeded(&ado, 3, 3, 0)),
         ]);
         assert_eq!(r.summary.connections.len(), 3);
-        assert_eq!(r.items.len(), 2, "what was read");
+        // Every refresh started is an item, the lost one as last seen (queued): the row, not
+        // the item, says its status is unknown now.
+        assert_eq!(r.items.len(), 3, "every refresh started");
+        assert_eq!(r.items[1].status, RunStatus::Queued);
         let json = serde_json::to_value(&r).unwrap();
         let rows = json["summary"]["connections"].as_array().unwrap();
         assert_eq!(rows[0]["status"], "complete");
@@ -682,6 +726,7 @@ mod tests {
         let gl = &rows[1];
         assert_eq!(gl["status"], "unavailable");
         assert_eq!(gl["run"], lost_id.to_string());
+        assert_eq!(gl["head_refresh"], lost_id.to_string());
         assert_eq!(gl["targeted"], 8);
         assert!(gl["observed"].is_null() && gl["unread"].is_null() && gl["unobserved"].is_null());
         assert!(
@@ -795,7 +840,7 @@ mod tests {
             RunStatus::Succeeded,
             Some(run(&lab, RunStatus::Succeeded, 5, 0)),
         );
-        let r = sync(lab.clone(), all, true, None);
+        let r = sync(lab.clone(), SyncAsked::Run(Box::new(all), true));
         assert!(r.complete(), "{:?}", r.warnings);
         assert_eq!(r.exit(true, true), Exit::Ok);
         let json = serde_json::to_value(&r).unwrap();
@@ -807,7 +852,7 @@ mod tests {
             RunStatus::Succeeded,
             Some(run(&lab, RunStatus::Succeeded, 5, 1)),
         );
-        let r = sync(lab, one_unread, true, None);
+        let r = sync(lab, SyncAsked::Run(Box::new(one_unread), true));
         assert_eq!(r.summary.connections[0].status, Status::Partial);
         assert_eq!(r.exit(true, false), Exit::Ok);
         assert_eq!(r.exit(true, true), Exit::Incomplete);
@@ -823,29 +868,82 @@ mod tests {
             RunStatus::Running,
             Some(run(&lab, RunStatus::Succeeded, 5, 0)),
         );
-        let r = sync(lab.clone(), finishing.clone(), true, None);
+        let r = sync(
+            lab.clone(),
+            SyncAsked::Run(Box::new(finishing.clone()), true),
+        );
         assert_eq!(r.summary.connections[0].status, Status::Pending);
         assert_eq!(r.exit(true, true), Exit::Unfinished);
-        let r = sync(lab.clone(), finishing.clone(), false, None);
+        let r = sync(
+            lab.clone(),
+            SyncAsked::Run(Box::new(finishing.clone()), false),
+        );
         assert_eq!(r.exit(false, false), Exit::Ok);
 
         let failed = a_sync(&lab, RunStatus::Failed, None);
-        let r = sync(lab.clone(), failed, true, None);
+        let r = sync(lab.clone(), SyncAsked::Run(Box::new(failed.clone()), true));
         let row = &r.summary.connections[0];
         assert_eq!(
-            (row.status, row.run, row.targeted),
-            (Status::Failed, None, None)
+            (row.status, row.run.clone(), row.head_refresh, row.targeted),
+            (Status::Failed, Some(failed.id.to_string()), None, None)
         );
         assert_eq!(r.exit(true, false), Exit::Failed);
 
-        let lost = Some((
-            "the API answered 502".to_string(),
-            "repoplane run wait x".to_string(),
-        ));
-        let r = sync(lab, finishing, true, lost);
-        assert_eq!(r.summary.connections[0].status, Status::Unavailable);
+        let r = sync(
+            lab.clone(),
+            SyncAsked::Unavailable(
+                Box::new(finishing.clone()),
+                "the API answered 502".into(),
+                "repoplane run wait x".into(),
+            ),
+        );
+        // The sync as last seen, its refresh id kept; the row says its status is unknown.
+        assert_eq!(r.items[0].status, RunStatus::Running);
+        let row = &r.summary.connections[0];
+        assert_eq!(row.status, Status::Unavailable);
+        assert_eq!(row.run.as_deref(), Some(finishing.id.to_string().as_str()));
+        assert_eq!(
+            row.head_refresh,
+            finishing.head_refresh.as_ref().map(|h| h.id)
+        );
         assert!(
             r.warnings[0].contains("repoplane run wait x"),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.exit(true, false), Exit::Failed);
+    }
+
+    /// The row's `run` is the sync's id whatever its refresh is doing: the id to wait on.
+    #[test]
+    fn a_sync_row_names_the_sync() {
+        let lab = conn("lab", ForgeKind::Forgejo);
+        let refresh = run(&lab, RunStatus::Succeeded, 5, 0);
+        let hrf = refresh.id;
+        let done = a_sync(&lab, RunStatus::Succeeded, Some(refresh));
+        let r = sync(lab, SyncAsked::Run(Box::new(done.clone()), true));
+        let row = &r.summary.connections[0];
+        assert_eq!(row.run.as_deref(), Some(done.id.to_string().as_str()));
+        assert_eq!(row.head_refresh, Some(hrf));
+    }
+
+    /// A sync the API refused is a report all the same: no item, no id made up, a failed row.
+    #[test]
+    fn a_refused_sync_is_a_failed_row() {
+        let lab = conn("lab", ForgeKind::Github);
+        let r = sync(
+            lab,
+            SyncAsked::Refused("a reconcile of \"lab\" is already running".into()),
+        );
+        assert!(r.items.is_empty() && !r.complete());
+        let json = serde_json::to_value(&r).unwrap();
+        let row = &json["summary"]["connections"][0];
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["connection"], "lab");
+        assert!(row["run"].is_null() && row["head_refresh"].is_null());
+        assert!(row["targeted"].is_null());
+        assert!(
+            r.warnings[0].contains("already running"),
             "{:?}",
             r.warnings
         );
