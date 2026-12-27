@@ -735,6 +735,22 @@ impl Stack {
             .with_context(|| format!("decode: {raw}{}", String::from_utf8_lossy(&out.stderr)))
     }
 
+    /// Runs the CLI, whatever its exit status: the status, stdout and stderr, as they are.
+    pub async fn cli_raw(&self, args: &[&str]) -> anyhow::Result<(Option<i32>, String, String)> {
+        let out = Command::new(self.bin.join("repoplane"))
+            .args(args)
+            .env("REPOPLANE_CONFIG", "/nonexistent/repoplane-e2e.yaml")
+            .env("REPOPLANE_API_URL", &self.api_url)
+            .env("REPOPLANE_TOKEN", &self.api_token)
+            .output()
+            .await?;
+        Ok((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ))
+    }
+
     /// Runs the CLI with JSON output, whatever its exit status: the status, the decoded
     /// stdout, and the stderr.
     pub async fn cli_exit<T: DeserializeOwned>(

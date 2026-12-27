@@ -125,11 +125,13 @@ workers gave their read time ages from when it was recorded.
 
 **Selectors** choose repositories from the inventory, for `repo list` and `sync` (and later for
 check rules): `--topic node`, `--name '*-starter'` (the last path segment, `*` for any
-characters, no `/`) and `--archived false`, combined with AND. A selector a forge cannot answer,
-such as a topic on Azure DevOps, is refused before anything starts when the command names that
-connection (`sync ado`, `repo list --connection ado`). Across connections, `repo list` leaves the
-repositories it cannot decide neither selected nor ruled out, and says how many and why; `sync`
-skips the connection and reports it `skipped`
+characters, no `/`) and `--archived false`, combined with AND. A malformed selector (a name with
+a `/`, a blank topic) is an invalid argument: exit 2, before any request. A selector a connection
+in scope cannot answer, such as a topic when one of them is on Azure DevOps, is refused too,
+exit 2, before anything starts: there is no partial answer, and in a mixed fleet the command
+names a connection that can (`sync gh --topic node`). Repositories a forge with topics did not
+report topics for are neither selected nor ruled out: they are counted as `unselected`, with the
+reason, and leave the answer `partial`
 ([ADR 0015](docs/adr/0015-selectors-choose-repositories-from-the-inventory.md)).
 
 **Runs** outlive the command that starts them. Each command prints the id of the run it started
@@ -159,7 +161,6 @@ sync has ended, and `pending` until then; a sync the API refused is a `failed` r
 |---------------|---------|
 | `complete`    | Everything the selector chose, nothing it could not decide; for a sync, every target's HEAD observed. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
 | `partial`     | Repositories the selector could not decide (`unselected`), or targets whose HEAD the refresh did not observe: `unread` (the forge refused the token) or `unobserved` (read but not recorded: the default branch changed, the repository went inaccessible, or a later read was recorded first). |
-| `skipped`     | A forge without the selector's capability (topics), in a sync across connections. |
 | `failed`      | The sync could not be started, or failed (its reconcile or its refresh). |
 | `pending`     | The sync has not finished. |
 | `unavailable` | The sync started, but its status could not be read; the warning gives the `run wait` that picks it up. Or the request to start it got no answer, or a success this CLI cannot read: `submitted` is `null` (it may have started) or `true`, never `false`. |

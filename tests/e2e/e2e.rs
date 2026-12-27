@@ -676,46 +676,22 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
             .await?;
         anyhow::ensure!(v.get("unselected").is_none(), "ruled out by name: {v}");
 
-        // The CLI says the same, once though the inventory spans pages, and the JSON keeps
-        // what it could list; --require-complete fails on it.
-        type Repos = Report<repoplane_proto::api::Repository>;
-        for strict in [false, true] {
-            let mut args = vec!["repo", "list", "--topic", "node"];
-            if strict {
-                args.push("--require-complete");
-            }
-            let (code, r, _) = s.stack.cli_exit::<Repos>(&args).await?;
-            let row = r.summary.of(&s.connection)?;
+        // The CLI refuses a selector a connection in scope cannot answer, before anything
+        // starts: exit 2, naming the connection, nothing on stdout.
+        let args: [&[&str]; 3] = [
+            &["repo", "list", "--topic", "node"],
+            &["sync", "--topic", "node"],
+            &["sync", "--topic", "node", "--require-complete"],
+        ];
+        for args in args {
+            let (code, stdout, stderr) = s.stack.cli_raw(args).await?;
             anyhow::ensure!(
-                code == Some(if strict { 1 } else { 0 })
-                    && !r.summary.complete
-                    && row["status"] == "partial"
-                    && row["unselected"] == active
-                    && r.warnings.len() == 1
-                    && r.warnings[0].contains(s.connection.as_str()),
-                "repo list --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
-                r.summary,
-                r.warnings
-            );
-        }
-        // A sync across connections skips the forge without topics, says so, and is not
-        // complete; nothing is started for it.
-        for strict in [false, true] {
-            let mut args = vec!["sync", "--topic", "node"];
-            if strict {
-                args.push("--require-complete");
-            }
-            let (code, r, _) = s.stack.cli_exit::<Report<Sync>>(&args).await?;
-            let row = r.summary.of(&s.connection)?;
-            anyhow::ensure!(
-                code == Some(if strict { 1 } else { 0 })
-                    && r.items.is_empty()
-                    && row["status"] == "skipped"
-                    && row["targeted"].is_null()
-                    && row["unselected"].is_null(),
-                "sync --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
-                r.summary,
-                r.warnings
+                code == Some(2)
+                    && stdout.is_empty()
+                    && stderr.contains("no repository topics")
+                    && stderr.contains(s.connection.as_str())
+                    && !stderr.contains("started"),
+                "{args:?}: exit {code:?}, {stdout} {stderr}"
             );
         }
     }
@@ -1063,15 +1039,10 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
     let mut args = vec!["sync", &s.connection];
     args.extend(bad);
     let before = s.stack.repos(&s.connection, false).await?;
-    let (code, refused, stderr) = s.stack.cli_exit::<Report<Sync>>(&args).await?;
-    let row = &refused.summary.connections[0];
+    let (code, stdout, stderr) = s.stack.cli_raw(&args).await?;
     anyhow::ensure!(
-        code == Some(1)
-            && refused.items.is_empty()
-            && row["status"] == "failed"
-            && row["run"].is_null()
-            && !stderr.contains("started"),
-        "sync {bad:?}: exit {code:?}, {row} {stderr}"
+        code == Some(2) && stdout.is_empty() && !stderr.contains("started"),
+        "sync {bad:?}: exit {code:?}, {stdout} {stderr}"
     );
     // Nothing was left behind: a reconcile left queued with no workflow would be joined here
     // and never end.

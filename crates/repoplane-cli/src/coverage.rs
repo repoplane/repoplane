@@ -10,7 +10,6 @@
 //! | A reconciled inventory, empty                | `complete`           |
 //! | A selector that matches nothing              | `complete`           |
 //! | Repositories the selector cannot decide      | `partial`            |
-//! | A forge without the selector's capability    | `skipped`            |
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -44,8 +43,6 @@ pub enum Status {
     /// Some repositories the selector could not decide, or targets whose HEAD the refresh did
     /// not observe: unread, or read but not recorded.
     Partial,
-    /// Not asked: the forge cannot answer the selector.
-    Skipped,
     /// The refresh could not be started, or failed.
     Failed,
     /// The refresh has not finished: what it read is not known yet.
@@ -432,8 +429,6 @@ pub fn refresh<W: Into<Who>>(asked: Vec<(W, Asked)>) -> Report<HeadRefresh, Refr
 
 /// How asking one connection for a sync went.
 pub enum SyncAsked {
-    /// Not asked: the forge cannot answer the selector.
-    Skipped(String),
     /// The API refused it, or was never reached: nothing was started.
     Refused(String),
     /// The sync may have been started, or was, but nothing of it is known.
@@ -478,11 +473,6 @@ pub fn sync(c: impl Into<Who>, asked: SyncAsked) -> Report<Sync, RefreshCoverage
         reason: Some(reason),
     };
     let (s, waited, lost) = match asked {
-        SyncAsked::Skipped(reason) => {
-            let warning = format!("skipped {}: {reason}", c.name);
-            let row = blank(Status::Skipped, Some(false), reason);
-            return Report::new(Vec::new(), vec![row], vec![warning]);
-        }
         SyncAsked::Refused(e) => {
             let warning = format!("no sync for {}: {e}", c.name);
             let row = blank(Status::Failed, Some(false), e);
@@ -666,7 +656,6 @@ mod tests {
     #[test]
     fn a_sync_across_connections_reports_unknowns_as_null() {
         let gh = conn("gh", ForgeKind::Github);
-        let ado = conn("ado", ForgeKind::Azuredevops);
         let lab = conn("lab", ForgeKind::Forgejo);
         let down = conn("down", ForgeKind::Gitlab);
         let pending = a_sync(
@@ -681,10 +670,6 @@ mod tests {
         );
         let r = syncs(vec![
             (&gh, SyncAsked::Run(Box::new(pending), false)),
-            (
-                &ado,
-                SyncAsked::Skipped("azuredevops has no repository topics".into()),
-            ),
             (&lab, SyncAsked::Run(Box::new(partial), true)),
             (&down, SyncAsked::Refused("the API answered 502".into())),
         ]);
@@ -697,10 +682,6 @@ mod tests {
         assert_eq!(gh["status"], "pending");
         assert_eq!(gh["targeted"], 12);
         assert!(gh["observed"].is_null() && gh["unread"].is_null());
-        let ado = row("ado");
-        assert_eq!(ado["status"], "skipped");
-        // Not asked: what its selector would leave undecided is not known.
-        assert!(ado["targeted"].is_null() && ado["unselected"].is_null());
         let lab = row("lab");
         assert_eq!(lab["status"], "partial");
         assert_eq!(

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{AuthMode, CreateConnection, RunStatus, Selector};
+use repoplane_proto::api::{AuthMode, Connection, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
@@ -65,8 +65,8 @@ enum Command {
     /// then reads the default-branch HEAD of every repository the reconcile left active: one
     /// run per connection (syn_…). `sync lab` does the same for one connection. A selector
     /// (`--topic node`) reads only the HEADs it chooses; the inventory is always reconciled
-    /// whole. Across connections, a forge that cannot answer the selector (a topic on Azure
-    /// DevOps) is skipped and reported.
+    /// whole. A selector a connection in scope cannot answer (a topic on Azure DevOps) is
+    /// refused before anything starts, exit 2.
     ///
     /// Reading HEADs is the cost: one git request per repository, against one API request per
     /// page of 50 to 100 repositories for the reconcile. `--no-heads` only reconciles (rec_…).
@@ -95,8 +95,8 @@ enum Command {
         /// How long to wait for every run, together, counted from when the command starts.
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
-        /// Exit 1 unless every connection's sync read every HEAD it chose: none skipped,
-        /// failed, unfinished, unread or left undecided by the selector. The JSON `summary`
+        /// Exit 1 unless every connection's sync read every HEAD it chose: none failed,
+        /// unfinished, unread or left undecided by the selector. The JSON `summary`
         /// says which, per connection. A sync not waited for cannot be complete.
         #[arg(long, conflicts_with_all = ["detach", "no_heads"])]
         require_complete: bool,
@@ -138,15 +138,61 @@ struct AddArgs {
 /// Which repositories a command acts on (ADR 0015); the flags combine with AND.
 #[derive(clap::Args, Default)]
 struct SelectArgs {
-    /// Only repositories with this topic; repeat for any of several.
-    #[arg(long)]
+    /// Only repositories with this topic; repeat for any of several. Refused when a connection
+    /// in scope has no topics (Azure DevOps): name a connection that has them.
+    #[arg(long, value_parser = parse_topic)]
     topic: Vec<String>,
     /// Only repositories whose name matches, `*` standing for any characters: `*-starter`,
     /// `s4a-roma-*-starter`. The name is the last path segment, so no `/`.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_name)]
     name: Option<String>,
     #[arg(long)]
     archived: Option<bool>,
+}
+
+/// A topic as `Selector::validate` takes it, refused when the arguments are read (exit 2).
+fn parse_topic(s: &str) -> Result<String, String> {
+    Selector {
+        topic: vec![s.to_string()],
+        ..Selector::default()
+    }
+    .validate()
+    .map(|()| s.to_string())
+}
+
+/// A name pattern as `Selector::validate` takes it, refused when the arguments are read.
+fn parse_name(s: &str) -> Result<String, String> {
+    Selector {
+        name: Some(s.to_string()),
+        ..Selector::default()
+    }
+    .validate()
+    .map(|()| s.to_string())
+}
+
+/// A selector a connection in scope cannot answer: what to say, refusing the command before
+/// anything starts. A topic needs a forge with topics; there is no partial answer.
+fn unanswerable(select: &Selector, connections: &[Connection]) -> Option<String> {
+    if select.topic.is_empty() {
+        return None;
+    }
+    let without: Vec<String> = connections
+        .iter()
+        .filter(|c| !c.forge.caps().topics)
+        .map(|c| format!("{} ({})", c.name, c.forge))
+        .collect();
+    (!without.is_empty()).then(|| {
+        format!(
+            "--topic: {} has no repository topics; name a connection that has them",
+            without.join(", ")
+        )
+    })
+}
+
+/// Invalid arguments found after reading the fleet: said on stderr, exit 2, as clap does.
+fn usage(msg: &str) -> ExitCode {
+    eprintln!("repoplane: {msg}");
+    ExitCode::from(2)
 }
 
 impl From<SelectArgs> for Selector {
@@ -307,7 +353,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // One deadline for every run: --timeout bounds the command, not each run.
             let deadline = Deadline::after(timeout);
             let resume = resume.strict(require_complete);
-            let named = connection.is_some();
             let connections = match connection {
                 Some(c) => vec![api.connection(&c).await?],
                 None => api.connections().await?.items,
@@ -316,15 +361,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return reconcile_all(&api, out, &resume, connections, wait, deadline).await;
             }
             let select = Selector::from(select);
+            if let Some(msg) = unanswerable(&select, &connections) {
+                return Ok(usage(&msg));
+            }
             // Every connection is asked at once, whatever another answered: one the API refuses
             // is reported, not the end of the command.
             let api = &api;
             let select = &select;
             let mut asked = join_all(connections.into_iter().map(|c| async move {
-                if !select.topic.is_empty() && !c.forge.caps().topics && !named {
-                    let why = format!("{} has no repository topics", c.forge);
-                    return (Who::from(&c), SyncAsked::Skipped(why));
-                }
                 let a = match api.sync(&c.id.to_string(), select).await {
                     Ok(r) => {
                         started(&r.id.to_string());
@@ -405,9 +449,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Some(c) => vec![api.connection(c).await?],
                 None => api.connections().await?.items,
             };
+            let select = Selector::from(select);
+            if let Some(msg) = unanswerable(&select, &covered) {
+                return Ok(usage(&msg));
+            }
             let mut q = RepoQuery {
                 connection,
-                select: select.into(),
+                select,
                 include_inaccessible,
                 ..RepoQuery::default()
             };
@@ -1208,6 +1256,68 @@ mod tests {
         assert!(
             Cli::try_parse_from(["repoplane", "repo", "refresh-heads"]).is_err(),
             "replaced by sync"
+        );
+    }
+
+    /// A malformed selector is refused as the arguments are read, whatever the fleet holds:
+    /// exit 2, before any request.
+    #[test]
+    fn a_malformed_selector_is_an_invalid_argument() {
+        for args in [
+            &["sync", "--name", "org/repo"][..],
+            &["sync", "--topic", "  "],
+            &["sync", "--name", ""],
+            &["repo", "list", "--name", "acme/*"],
+            &["repo", "list", "--topic", "a\0b"],
+        ] {
+            let argv = std::iter::once(&"repoplane").chain(args);
+            let e = Cli::try_parse_from(argv)
+                .err()
+                .unwrap_or_else(|| panic!("{args:?}"));
+            assert_eq!(e.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    /// A topic is refused when any connection in scope has none: no partial answer.
+    #[test]
+    fn a_topic_needs_every_connection_to_have_topics() {
+        use repoplane_proto::id::ConnectionId;
+        let conn = |name: &str, forge| Connection {
+            id: ConnectionId::new(),
+            name: name.into(),
+            forge,
+            org: "acme".into(),
+            base_url: String::new(),
+            auth: AuthMode::Token,
+            queue: "q".into(),
+            created_at: chrono::Utc::now(),
+            repositories: 0,
+            last_reconciled_at: None,
+            heads_observed: 0,
+            heads_never_observed: 0,
+            oldest_head_read_at: None,
+            check: None,
+        };
+        let gh = conn("gh", ForgeKind::Github);
+        let ado = conn("ado", ForgeKind::Azuredevops);
+        let topic = Selector {
+            topic: vec!["node".into()],
+            ..Selector::default()
+        };
+        assert!(unanswerable(&topic, std::slice::from_ref(&gh)).is_none());
+        let msg = unanswerable(&topic, &[gh.clone(), ado.clone()]).unwrap();
+        assert!(
+            msg.contains("ado (azuredevops)") && !msg.contains("gh"),
+            "{msg}"
+        );
+        assert!(unanswerable(&topic, std::slice::from_ref(&ado)).is_some());
+        let name = Selector {
+            name: Some("*-api".into()),
+            ..Selector::default()
+        };
+        assert!(
+            unanswerable(&name, &[gh, ado]).is_none(),
+            "every forge has names"
         );
     }
 
