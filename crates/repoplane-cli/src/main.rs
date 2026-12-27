@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use futures::future::join_all;
 use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{AuthMode, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
@@ -91,7 +92,7 @@ enum Command {
         /// Print each run's id and return without waiting; `repoplane run wait <id>` waits.
         #[arg(long = "async", id = "detach")]
         detach: bool,
-        /// How long to wait for every run, together.
+        /// How long to wait for every run, together, counted from when the command starts.
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
         /// Exit 1 unless every connection's sync read every HEAD it chose: none skipped,
@@ -315,16 +316,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return reconcile_all(&api, out, &resume, connections, wait, deadline).await;
             }
             let select = Selector::from(select);
-            // Every connection is asked, whatever another answered: one the API refuses is
-            // reported, not the end of the command.
-            let mut asked = Vec::new();
-            for c in connections {
+            // Every connection is asked at once, whatever another answered: one the API refuses
+            // is reported, not the end of the command.
+            let api = &api;
+            let select = &select;
+            let mut asked = join_all(connections.into_iter().map(|c| async move {
                 if !select.topic.is_empty() && !c.forge.caps().topics && !named {
                     let why = format!("{} has no repository topics", c.forge);
-                    asked.push((Who::from(&c), SyncAsked::Skipped(why)));
-                    continue;
+                    return (Who::from(&c), SyncAsked::Skipped(why));
                 }
-                let a = match api.sync(&c.id.to_string(), &select).await {
+                let a = match api.sync(&c.id.to_string(), select).await {
                     Ok(r) => {
                         started(&r.id.to_string());
                         SyncAsked::Run(Box::new(r), wait)
@@ -334,23 +335,40 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         Err(u) => SyncAsked::Uncertain(u),
                     },
                 };
-                asked.push((Who::from(&c), a));
-            }
+                (Who::from(&c), a)
+            }))
+            .await;
             if wait {
-                for (_, a) in &mut asked {
-                    let SyncAsked::Run(r, _) = a else { continue };
-                    let id = r.id.to_string();
-                    let ask = |w| api.sync_status(&id, w);
-                    // A status that cannot be read is that connection's, not the command's:
-                    // the others are still waited for, under the same deadline.
-                    match wait_until(&id, deadline, &resume, ask, |r| r.status, (**r).clone()).await
-                    {
-                        Ok(now) => **r = now,
+                let at: Vec<usize> = (0..asked.len())
+                    .filter(|&i| matches!(asked[i].1, SyncAsked::Run(..)))
+                    .collect();
+                let runs = at
+                    .iter()
+                    .map(|&i| match &asked[i].1 {
+                        SyncAsked::Run(r, _) => (**r).clone(),
+                        _ => unreachable!("chosen for being a run"),
+                    })
+                    .collect();
+                let ask = |id: String, w| async move { api.sync_status(&id, w).await };
+                let done = wait_all(
+                    runs,
+                    deadline,
+                    &resume,
+                    ask,
+                    |r| r.id.to_string(),
+                    |r| r.status,
+                )
+                .await;
+                // A status that cannot be read is that connection's, not the command's.
+                for (i, d) in at.into_iter().zip(done) {
+                    asked[i].1 = match d {
+                        Ok(now) => SyncAsked::Run(Box::new(now), true),
                         Err(l) => {
+                            let id = l.last.id.to_string();
                             let why = format!("{:#}", l.error);
-                            *a = SyncAsked::Unavailable(Box::new(l.last), why, resume.command(&id));
+                            SyncAsked::Unavailable(Box::new(l.last), why, resume.command(&id))
                         }
-                    }
+                    };
                 }
             }
             let report = coverage::syncs(asked);
@@ -439,12 +457,17 @@ async fn reconcile_all(
     if connections.is_empty() {
         warnings.push("no connection: nothing was reconciled".to_string());
     }
-    for c in &connections {
-        match api.reconcile(&c.id.to_string()).await {
-            Ok(r) => {
-                started(&r.id.to_string());
-                runs.push(r);
-            }
+    let asked = join_all(connections.iter().map(|c| async move {
+        let r = api.reconcile(&c.id.to_string()).await;
+        if let Ok(r) = &r {
+            started(&r.id.to_string());
+        }
+        (c, r)
+    }))
+    .await;
+    for (c, r) in asked {
+        match r {
+            Ok(r) => runs.push(r),
             Err(e) => {
                 failed = true;
                 warnings.push(match not_started(&e) {
@@ -455,25 +478,34 @@ async fn reconcile_all(
         }
     }
     let mut items = Vec::new();
-    for r in runs {
-        if !wait {
-            items.push(r);
-            continue;
-        }
-        let id = r.id.to_string();
-        let ask = |w| api.reconcile_status(&id, w);
-        match wait_until(&id, deadline, resume, ask, |r| r.status, r).await {
-            Ok(now) => items.push(now),
-            Err(l) => {
-                failed = true;
-                warnings.push(format!(
-                    "could not read the status of {id}: {:#}; `{}` picks it up",
-                    l.error,
-                    resume.command(&id)
-                ));
-                items.push(l.last);
+    if wait {
+        let ask = |id: String, w| async move { api.reconcile_status(&id, w).await };
+        let done = wait_all(
+            runs,
+            deadline,
+            resume,
+            ask,
+            |r| r.id.to_string(),
+            |r| r.status,
+        )
+        .await;
+        for d in done {
+            match d {
+                Ok(now) => items.push(now),
+                Err(l) => {
+                    failed = true;
+                    let id = l.last.id.to_string();
+                    warnings.push(format!(
+                        "could not read the status of {id}: {:#}; `{}` picks it up",
+                        l.error,
+                        resume.command(&id)
+                    ));
+                    items.push(l.last);
+                }
             }
         }
+    } else {
+        items = runs;
     }
     for r in &items {
         if r.status == RunStatus::Failed {
@@ -620,6 +652,31 @@ where
 struct Lost<T> {
     last: T,
     error: anyhow::Error,
+}
+
+/// Waits for every run at once, each as `wait_until` does, under the one deadline: the command
+/// ends by its --timeout and one status read's grace, however many runs it waits for. The
+/// results are in the order of `runs`.
+async fn wait_all<T, F, Fut>(
+    runs: Vec<T>,
+    deadline: Deadline,
+    resume: &Resume,
+    ask: F,
+    id: impl Fn(&T) -> String,
+    status: impl Fn(&T) -> RunStatus + Copy,
+) -> Vec<Result<T, Lost<T>>>
+where
+    F: Fn(String, Option<Duration>) -> Fut + Copy,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    join_all(runs.into_iter().map(|r| {
+        let id = id(&r);
+        async move {
+            let ask = |w| ask(id.clone(), w);
+            wait_until(&id, deadline, resume, ask, status, r).await
+        }
+    }))
+    .await
 }
 
 /// When a command's --timeout runs out. Several waits in one command share one, so the
@@ -993,6 +1050,29 @@ mod tests {
             &asked[1..],
             &[("hrf_a", None), ("hrf_b", None), ("hrf_c", None)]
         );
+    }
+
+    /// Runs are waited for at once: the last look at each, past the deadline, is made together,
+    /// so a slow API costs the command one slow read, not one per run.
+    #[tokio::test]
+    async fn runs_are_waited_for_together() {
+        let deadline = Deadline::after(Duration::from_millis(1000));
+        let resume = Resume::new(None, None);
+        let started = Instant::now();
+        let ask = |_id: String, w: Option<Duration>| async move {
+            match w {
+                Some(w) => tokio::time::sleep(w).await,
+                // The API is slow to answer a plain read.
+                None => tokio::time::sleep(Duration::from_millis(2000)).await,
+            }
+            Ok(RunStatus::Running)
+        };
+        let runs = vec![RunStatus::Queued; 3];
+        let done = wait_all(runs, deadline, &resume, ask, |_| "syn_x".into(), |s| *s).await;
+        assert!(done.iter().all(|d| matches!(d, Ok(RunStatus::Running))));
+        // One after another: 1 s, then 2 s per run, 7 s in all.
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(4000), "took {took:?}");
     }
 
     #[test]
