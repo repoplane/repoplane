@@ -9,11 +9,11 @@ use anyhow::Context;
 
 use forgelab::forge::Settings;
 use repoplane_e2e::{
-    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, unreadable_count,
-    workspace_root,
+    ForgeProxy, ForgeSide, Reconciles, Report, Stack, compare, expected, note, sandbox,
+    unreadable_count, workspace_root,
 };
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{HeadRefresh, RepositoryStatus};
+use repoplane_proto::api::{HeadRefresh, RepositoryStatus, Sync};
 
 type Scenario<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>>;
 
@@ -48,8 +48,6 @@ async fn inventory() {
         connection.clone(),
         "--org".into(),
         side.org.clone(),
-        "--auth".into(),
-        "token".into(),
     ];
     if side.sandbox == "local" {
         add.extend(["--base-url".into(), side.base_url.clone()]);
@@ -700,14 +698,14 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
                 r.warnings
             );
         }
-        // A refresh across connections skips the forge without topics, says so, and is not
+        // A sync across connections skips the forge without topics, says so, and is not
         // complete; nothing is started for it.
         for strict in [false, true] {
-            let mut args = vec!["repo", "refresh-heads", "--topic", "node"];
+            let mut args = vec!["sync", "--topic", "node"];
             if strict {
                 args.push("--require-complete");
             }
-            let (code, r, _) = s.stack.cli_exit::<Report<HeadRefresh>>(&args).await?;
+            let (code, r, _) = s.stack.cli_exit::<Report<Sync>>(&args).await?;
             let row = r.summary.of(&s.connection)?;
             anyhow::ensure!(
                 code == Some(if strict { 1 } else { 0 })
@@ -715,7 +713,7 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
                     && row["status"] == "skipped"
                     && row["targeted"].is_null()
                     && row["unselected"].is_null(),
-                "refresh-heads --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
+                "sync --topic node (strict {strict}): exit {code:?}, {:?} {:?}",
                 r.summary,
                 r.warnings
             );
@@ -812,8 +810,6 @@ async fn shifting_listing(s: &Suite) -> anyhow::Result<()> {
             conn,
             "--org",
             &s.side.org,
-            "--auth",
-            "token",
             "--base-url",
             &proxy.base_url,
         ])
@@ -877,12 +873,12 @@ async fn shifting_listing(s: &Suite) -> anyhow::Result<()> {
 /// Temporal holds the run while no worker serves the connection's queue: the worker dies, a
 /// reconcile is requested and cannot finish, a worker comes back, and that same run completes
 /// with the inventory intact. Local only: what is tested is the orchestration, not the forge.
-/// `sync --heads`: a reconcile, then a head refresh of every active repository, each a run of
-/// its own under the sync.
+/// `sync`: a reconcile, then a head refresh of every active repository, each a run of its own
+/// under the sync.
 async fn sync(s: &Suite) -> anyhow::Result<()> {
     let report: Report<repoplane_proto::api::Sync> = s
         .stack
-        .cli_json(&["sync", &s.connection, "--heads", "--timeout", "20m"])
+        .cli_json(&["sync", &s.connection, "--timeout", "20m"])
         .await?;
     let complete = report.summary.complete;
     let r = report
@@ -940,7 +936,7 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `sync` alone reconciles and reads no HEAD; `sync --heads` with a selector is one sync that
+/// `sync --no-heads` reconciles and reads no HEAD; `sync` with a selector is one sync that
 /// reconciles, then reads only the HEADs the selector chooses; a selector that cannot choose is
 /// refused before anything starts.
 async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
@@ -955,8 +951,13 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
 
     let (code, r, stderr) = s
         .stack
-        .cli_exit::<Reconcile>(&["sync", &s.connection, "--timeout", "20m"])
+        .cli_exit::<Reconciles>(&["sync", &s.connection, "--no-heads", "--timeout", "20m"])
         .await?;
+    let r: Reconcile = r
+        .items
+        .into_iter()
+        .next()
+        .context("sync --no-heads has no item")?;
     anyhow::ensure!(
         code == Some(0)
             && r.status.as_str() == "succeeded"
@@ -1004,7 +1005,6 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
         .cli_exit::<Report<Sync>>(&[
             "sync",
             &s.connection,
-            "--heads",
             "--name",
             &name,
             "--timeout",
@@ -1014,7 +1014,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
         .await?;
     anyhow::ensure!(
         report.summary.complete,
-        "sync --heads --name {name}: not complete: {:?}",
+        "sync --name {name}: not complete: {:?}",
         report.warnings
     );
     let t = report.items.first().context("sync -o json has no item")?;
@@ -1031,7 +1031,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
             && h.targeted == selected.len() as i64
             && h.observed == h.targeted
             && stderr.contains(&format!("started {}", t.id)),
-        "sync --heads --name {name}: exit {code:?}, sync {} reconcile {}, refresh {} targeted {} \
+        "sync --name {name}: exit {code:?}, sync {} reconcile {}, refresh {} targeted {} \
          observed {} of {} selected: {stderr}",
         t.status.as_str(),
         t.reconcile.status.as_str(),
@@ -1060,7 +1060,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
     } else {
         &["--topic", "node"]
     };
-    let mut args = vec!["sync", &s.connection, "--heads"];
+    let mut args = vec!["sync", &s.connection];
     args.extend(bad);
     let before = s.stack.repos(&s.connection, false).await?;
     let (code, refused, stderr) = s.stack.cli_exit::<Report<Sync>>(&args).await?;
@@ -1071,14 +1071,19 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
             && row["status"] == "failed"
             && row["run"].is_null()
             && !stderr.contains("started"),
-        "sync --heads {bad:?}: exit {code:?}, {row} {stderr}"
+        "sync {bad:?}: exit {code:?}, {row} {stderr}"
     );
     // Nothing was left behind: a reconcile left queued with no workflow would be joined here
     // and never end.
     let (code, next, _) = s
         .stack
-        .cli_exit::<repoplane_proto::api::Reconcile>(&["sync", &s.connection, "--timeout", "5m"])
+        .cli_exit::<Reconciles>(&["sync", &s.connection, "--no-heads", "--timeout", "5m"])
         .await?;
+    let next = next
+        .items
+        .into_iter()
+        .next()
+        .context("sync --no-heads has no item")?;
     anyhow::ensure!(
         code == Some(0) && next.status.as_str() == "succeeded",
         "a sync after a refused one: exit {code:?}, {:?} {:?}",
@@ -1116,15 +1121,7 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(true);
     let first = s
         .stack
-        .cli_exit::<Report<Sync>>(&[
-            "sync",
-            conn,
-            "--heads",
-            "--archived",
-            "false",
-            "--timeout",
-            "2s",
-        ])
+        .cli_exit::<Report<Sync>>(&["sync", conn, "--archived", "false", "--timeout", "2s"])
         .await;
     // Whatever happened, the forge answers again.
     proxy.hold_listings(false);
@@ -1232,10 +1229,11 @@ async fn terminated(s: &Suite) -> anyhow::Result<()> {
     }
     s.stack.kill_worker().await?;
     let outcome = async {
-        let started: repoplane_proto::api::Reconcile = s
+        let started = s
             .stack
-            .cli_json(&["sync", &s.connection, "--async"])
-            .await?;
+            .cli_json::<Reconciles>(&["sync", &s.connection, "--no-heads", "--async"])
+            .await?
+            .one()?;
         let id = started.id.to_string();
         s.stack
             .terminate(&id, "e2e: terminated from outside")
@@ -1285,8 +1283,11 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
         ])
         .await?;
     proxy.hold_listings(true);
-    let started: repoplane_proto::api::Reconcile =
-        s.stack.cli_json(&["sync", conn, "--async"]).await?;
+    let started = s
+        .stack
+        .cli_json::<Reconciles>(&["sync", conn, "--no-heads", "--async"])
+        .await?
+        .one()?;
     let id = started.id.to_string();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while proxy.held() == 0 && std::time::Instant::now() < deadline {
@@ -1349,15 +1350,16 @@ async fn rate_limited(s: &Suite) -> anyhow::Result<()> {
             conn,
             "--org",
             &s.side.org,
-            "--auth",
-            "token",
             "--base-url",
             &proxy.base_url,
         ])
         .await?;
     proxy.rate_limit_next(1);
-    let started: repoplane_proto::api::Reconcile =
-        s.stack.cli_json(&["sync", conn, "--async"]).await?;
+    let started = s
+        .stack
+        .cli_json::<Reconciles>(&["sync", conn, "--no-heads", "--async"])
+        .await?
+        .one()?;
     let id = started.id.to_string();
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
     let waiting: repoplane_proto::api::Reconcile = s.stack.cli_json(&["run", "show", &id]).await?;
@@ -1399,15 +1401,16 @@ async fn refused(s: &Suite) -> anyhow::Result<()> {
             conn,
             "--org",
             &s.side.org,
-            "--auth",
-            "token",
             "--base-url",
             &proxy.base_url,
         ])
         .await?;
     proxy.refuse_token(true);
     let begun = std::time::Instant::now();
-    let out = s.stack.cli(&["sync", conn, "--output", "json"]).await;
+    let out = s
+        .stack
+        .cli(&["sync", conn, "--no-heads", "--output", "json"])
+        .await;
     let err = out
         .expect_err("a refused token must fail the reconcile")
         .to_string();
@@ -1492,7 +1495,15 @@ async fn no_token(s: &Suite) -> anyhow::Result<()> {
     let begun = std::time::Instant::now();
     let out = s
         .stack
-        .cli(&["sync", conn, "--timeout", "2m", "--output", "json"])
+        .cli(&[
+            "sync",
+            conn,
+            "--no-heads",
+            "--timeout",
+            "2m",
+            "--output",
+            "json",
+        ])
         .await;
     let Err(err) = out else {
         anyhow::bail!("a reconcile with no token for its forge succeeded");
@@ -1534,23 +1545,15 @@ async fn unreadable(s: &Suite) -> anyhow::Result<()> {
         ])
         .await?;
     s.stack.reconcile(conn).await?;
-    let refresh = [
-        "repo",
-        "refresh-heads",
-        "--connection",
-        conn,
-        "--timeout",
-        "5m",
-    ];
+    let refresh = ["sync", conn, "--timeout", "5m"];
 
     proxy.refuse_git(Some("billing-api"));
     let one = async {
-        let mut runs = s
-            .stack
-            .cli_json::<Report<HeadRefresh>>(&refresh)
-            .await?
-            .items;
-        let r = runs.pop().ok_or_else(|| anyhow::anyhow!("no refresh"))?;
+        let mut runs = s.stack.cli_json::<Report<Sync>>(&refresh).await?.items;
+        let r = runs
+            .pop()
+            .and_then(|s| s.head_refresh)
+            .ok_or_else(|| anyhow::anyhow!("no refresh"))?;
         anyhow::ensure!(
             r.status.as_str() == "succeeded" && r.unread == 1 && r.observed == r.targeted - 1,
             "one repository refused: {} targeted {} observed {} unread {} error {:?}",
@@ -1575,10 +1578,13 @@ async fn unreadable(s: &Suite) -> anyhow::Result<()> {
     let all = async {
         let mut runs = s
             .stack
-            .cli_json_failing::<Report<HeadRefresh>>(&refresh)
+            .cli_json_failing::<Report<Sync>>(&refresh)
             .await?
             .items;
-        let r = runs.pop().ok_or_else(|| anyhow::anyhow!("no refresh"))?;
+        let r = runs
+            .pop()
+            .and_then(|s| s.head_refresh)
+            .ok_or_else(|| anyhow::anyhow!("no refresh"))?;
         anyhow::ensure!(
             r.status.as_str() == "failed"
                 && r.error.as_deref().is_some_and(|e| e.contains("refused it")),
@@ -1845,10 +1851,8 @@ async fn archived(s: &Suite) -> anyhow::Result<()> {
     );
     let (code, _, _) = s
         .stack
-        .cli_exit::<Report<HeadRefresh>>(&[
-            "repo",
-            "refresh-heads",
-            "--connection",
+        .cli_exit::<Report<Sync>>(&[
+            "sync",
             &s.connection,
             "--archived",
             "true",

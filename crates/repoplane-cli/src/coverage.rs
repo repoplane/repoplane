@@ -19,7 +19,7 @@ use repoplane_proto::api::{Connection, HeadRefresh, Repository, RunStatus, Sync,
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use serde::Serialize;
 
-/// What `-o json` prints for `repo list`, `repo refresh-heads` and `sync --heads`.
+/// What `-o json` prints for `repo list` and `sync`.
 #[derive(Debug, Serialize)]
 pub struct Report<T, C> {
     pub items: Vec<T>,
@@ -76,8 +76,9 @@ pub struct RefreshCoverage {
     /// Whether the API took the run: `false` when it refused or was never reached, `null` when
     /// a request was sent and no answer came, so it may have.
     pub submitted: Option<bool>,
-    /// The run that picks this row up again with `run wait`: the refresh, or for `sync --heads`
-    /// the sync, from the moment the API accepted it. `null` when nothing was started.
+    /// The run that picks this row up again with `run wait`: the sync (or, for `run show` of a
+    /// head refresh, the refresh), from the moment the API accepted it. `null` when nothing was
+    /// started.
     pub run: Option<String>,
     /// The refresh whose counts these are: for a sync, `null` until its reconcile succeeded.
     pub head_refresh: Option<HeadRefreshId>,
@@ -282,14 +283,8 @@ pub struct Uncertain {
     pub accepted: bool,
 }
 
-/// How asking one connection for a head refresh went.
+/// A head refresh, as a command saw it.
 pub enum Asked {
-    /// Not asked: the forge cannot answer the selector.
-    Skipped(String),
-    /// The API refused, or was never reached: nothing was started.
-    Refused(String),
-    /// The refresh may have been started, or was, but nothing of it is known.
-    Uncertain(Uncertain),
     /// A refresh, as last seen; `waited` when the command waited for it.
     Run(Box<HeadRefresh>, bool),
     /// A refresh whose status could not be read while waiting: as it was last seen, the error,
@@ -298,7 +293,7 @@ pub enum Asked {
 }
 
 /// The warning for a request whose outcome is not known.
-fn uncertain(c: &Who, what: &str, u: &Uncertain) -> String {
+pub fn uncertain(c: &Who, what: &str, u: &Uncertain) -> String {
     if u.accepted {
         format!(
             "{}: the API started the {what}, but its answer could not be read: {}",
@@ -312,8 +307,9 @@ fn uncertain(c: &Who, what: &str, u: &Uncertain) -> String {
     }
 }
 
-/// `repo refresh-heads`. What each refresh's selector could not decide comes with the refresh,
-/// counted by the API with its targets: a connection not asked has no count.
+/// Head refreshes: `run show`/`run wait` of one, and a sync's once it has ended. What each
+/// refresh's selector could not decide comes with the refresh, counted by the API with its
+/// targets: a connection not asked has no count.
 pub fn refresh<W: Into<Who>>(asked: Vec<(W, Asked)>) -> Report<HeadRefresh, RefreshCoverage> {
     let mut items = Vec::new();
     let mut rows = Vec::new();
@@ -335,24 +331,6 @@ pub fn refresh<W: Into<Who>>(asked: Vec<(W, Asked)>) -> Report<HeadRefresh, Refr
             reason: None,
         };
         match a {
-            Asked::Skipped(reason) => {
-                warnings.push(format!("skipped {}: {reason}", c.name));
-                row.status = Status::Skipped;
-                row.submitted = Some(false);
-                row.reason = Some(reason);
-            }
-            Asked::Refused(e) => {
-                warnings.push(format!("no refresh for {}: {e}", c.name));
-                row.status = Status::Failed;
-                row.submitted = Some(false);
-                row.reason = Some(e);
-            }
-            Asked::Uncertain(u) => {
-                warnings.push(uncertain(&c, "refresh", &u));
-                row.status = Status::Unavailable;
-                row.submitted = u.accepted.then_some(true);
-                row.reason = Some(u.reason);
-            }
             Asked::Unavailable(r, e, resume) => {
                 warnings.push(format!(
                     "{}: could not read the status of {}: {e}; `{resume}` picks it up",
@@ -452,8 +430,10 @@ pub fn refresh<W: Into<Who>>(asked: Vec<(W, Asked)>) -> Report<HeadRefresh, Refr
     Report::new(items, rows, warnings)
 }
 
-/// How asking for a sync went.
+/// How asking one connection for a sync went.
 pub enum SyncAsked {
+    /// Not asked: the forge cannot answer the selector.
+    Skipped(String),
     /// The API refused it, or was never reached: nothing was started.
     Refused(String),
     /// The sync may have been started, or was, but nothing of it is known.
@@ -465,7 +445,19 @@ pub enum SyncAsked {
     Unavailable(Box<Sync>, String, String),
 }
 
-/// `sync --heads`, and `run show`/`run wait` of a sync: one connection, whose row is the sync's
+/// `sync` across connections: each connection's report, in one.
+pub fn syncs<W: Into<Who>>(asked: Vec<(W, SyncAsked)>) -> Report<Sync, RefreshCoverage> {
+    let (mut items, mut rows, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    for (c, a) in asked {
+        let r = sync(c, a);
+        items.extend(r.items);
+        rows.extend(r.summary.connections);
+        warnings.extend(r.warnings);
+    }
+    Report::new(items, rows, warnings)
+}
+
+/// `sync` of one connection, and `run show`/`run wait` of a sync: one connection, whose row is the sync's
 /// refresh's once the sync has ended. A sync still going is `pending` whatever its refresh
 /// says, as `finish_sync` has not run; one that failed is `failed`, its reconcile or its
 /// refresh being the reason. The row's `run` is the sync's id throughout.
@@ -486,6 +478,11 @@ pub fn sync(c: impl Into<Who>, asked: SyncAsked) -> Report<Sync, RefreshCoverage
         reason: Some(reason),
     };
     let (s, waited, lost) = match asked {
+        SyncAsked::Skipped(reason) => {
+            let warning = format!("skipped {}: {reason}", c.name);
+            let row = blank(Status::Skipped, Some(false), reason);
+            return Report::new(Vec::new(), vec![row], vec![warning]);
+        }
         SyncAsked::Refused(e) => {
             let warning = format!("no sync for {}: {e}", c.name);
             let row = blank(Status::Failed, Some(false), e);
@@ -664,28 +661,32 @@ mod tests {
         assert!(r.complete() && r.warnings.is_empty());
     }
 
-    /// What a refresh does not know is null: a run not waited for has read nothing anyone
-    /// knows of, and a connection never asked has no target count.
+    /// What a sync across connections does not know is null: a run not waited for has read
+    /// nothing anyone knows of, and a connection never asked has no target count.
     #[test]
-    fn a_refresh_reports_unknowns_as_null() {
+    fn a_sync_across_connections_reports_unknowns_as_null() {
         let gh = conn("gh", ForgeKind::Github);
         let ado = conn("ado", ForgeKind::Azuredevops);
         let lab = conn("lab", ForgeKind::Forgejo);
         let down = conn("down", ForgeKind::Gitlab);
-        let r = refresh(vec![
+        let pending = a_sync(
+            &gh,
+            RunStatus::Running,
+            Some(run(&gh, RunStatus::Queued, 12, 0)),
+        );
+        let partial = a_sync(
+            &lab,
+            RunStatus::Succeeded,
+            Some(run(&lab, RunStatus::Succeeded, 5, 2)),
+        );
+        let r = syncs(vec![
+            (&gh, SyncAsked::Run(Box::new(pending), false)),
             (
-                gh.clone(),
-                Asked::Run(Box::new(run(&gh, RunStatus::Queued, 12, 0)), false),
+                &ado,
+                SyncAsked::Skipped("azuredevops has no repository topics".into()),
             ),
-            (
-                ado.clone(),
-                Asked::Skipped("azuredevops has no repository topics".into()),
-            ),
-            (
-                lab.clone(),
-                Asked::Run(Box::new(run(&lab, RunStatus::Succeeded, 5, 2)), true),
-            ),
-            (down.clone(), Asked::Refused("the API answered 502".into())),
+            (&lab, SyncAsked::Run(Box::new(partial), true)),
+            (&down, SyncAsked::Refused("the API answered 502".into())),
         ]);
         assert!(!r.complete());
         assert_eq!(r.items.len(), 2, "runs only");
@@ -840,7 +841,10 @@ mod tests {
         let pending = || Asked::Run(Box::new(run(&gh, RunStatus::Running, 2, 0)), true);
         let failed = refresh(vec![
             (gh.clone(), pending()),
-            (gh.clone(), Asked::Refused("502".into())),
+            (
+                gh.clone(),
+                Asked::Run(Box::new(run(&gh, RunStatus::Failed, 2, 0)), true),
+            ),
         ]);
         assert_eq!(failed.exit(true, true), Exit::Failed);
         let waiting = refresh(vec![
@@ -1092,12 +1096,6 @@ mod tests {
             assert!(row.run.is_none() && r.items.is_empty());
             assert!(!r.warnings[0].contains("no sync"), "{:?}", r.warnings);
             assert_eq!(r.exit(true, false), Exit::Failed);
-
-            let r = refresh(vec![(lab.clone(), Asked::Uncertain(u()))]);
-            let row = &r.summary.connections[0];
-            assert_eq!(row.status, Status::Unavailable);
-            assert_eq!(row.submitted, accepted.then_some(true));
-            assert!(!r.warnings[0].contains("no refresh"), "{:?}", r.warnings);
         }
         let refused = sync(lab, SyncAsked::Refused("409".into()));
         assert_eq!(refused.summary.connections[0].submitted, Some(false));

@@ -173,15 +173,6 @@ impl Client {
         self.send(self.status_read(req, wait)).await
     }
 
-    pub async fn refresh_heads(&self, key: &str, select: &Selector) -> anyhow::Result<HeadRefresh> {
-        self.send(
-            self.http
-                .post(self.url(&format!("/connections/{}/head-refreshes", seg(key))))
-                .json(select),
-        )
-        .await
-    }
-
     pub async fn head_refresh_status(
         &self,
         id: &str,

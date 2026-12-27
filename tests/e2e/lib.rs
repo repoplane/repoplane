@@ -17,7 +17,7 @@ use forgelab::fleet::read_lock;
 use forgelab::forge::GitRemote;
 use forgelab::sandbox::{CommandError, Env, Options, load_config};
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{HeadRefresh, Reconcile, Repository};
+use repoplane_proto::api::{HeadRefresh, Reconcile, Repository, Sync};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use testcontainers::core::wait::HttpWaitStrategy;
@@ -777,29 +777,28 @@ impl Stack {
         serde_json::from_str(&body).with_context(|| format!("decode: {body}"))
     }
 
+    /// `sync --no-heads`: a reconcile, waited for.
     pub async fn reconcile(&self, connection: &str) -> anyhow::Result<Reconcile> {
-        self.cli_json(&["sync", connection, "--timeout", "20m"])
-            .await
+        self.cli_json::<Reconciles>(&["sync", connection, "--no-heads", "--timeout", "20m"])
+            .await?
+            .one()
     }
 
-    /// Reads HEADs of a connection's repositories (all, or those `filter` selects) and waits.
+    /// `sync`: reconciles, then reads HEADs of a connection's repositories (all, or those
+    /// `filter` selects) and waits; the sync's head refresh.
     pub async fn refresh_heads(
         &self,
         connection: &str,
         filter: &[&str],
     ) -> anyhow::Result<HeadRefresh> {
-        let mut args = vec![
-            "repo",
-            "refresh-heads",
-            "--connection",
-            connection,
-            "--timeout",
-            "20m",
-        ];
+        let mut args = vec!["sync", connection, "--timeout", "20m"];
         args.extend(filter);
-        let mut runs = self.cli_json::<Report<HeadRefresh>>(&args).await?.items;
-        anyhow::ensure!(runs.len() == 1, "want one refresh, got {}", runs.len());
-        let r = runs.remove(0);
+        let mut runs = self.cli_json::<Report<Sync>>(&args).await?.items;
+        anyhow::ensure!(runs.len() == 1, "want one sync, got {}", runs.len());
+        let s = runs.remove(0);
+        let r = s
+            .head_refresh
+            .ok_or_else(|| anyhow::anyhow!("sync {} has no head refresh: {:?}", s.id, s.error))?;
         anyhow::ensure!(
             r.status.as_str() == "succeeded",
             "head refresh {}: {:?}",
@@ -822,8 +821,28 @@ impl Stack {
     }
 }
 
-/// What `repo list` and `repo refresh-heads` print with `-o json`: the items, and what they
-/// covered per connection.
+/// What `sync --no-heads` prints with `-o json`: the reconciles.
+#[derive(Debug, serde::Deserialize)]
+pub struct Reconciles {
+    pub items: Vec<Reconcile>,
+    pub warnings: Vec<String>,
+}
+
+impl Reconciles {
+    /// The one reconcile of a command given one connection.
+    pub fn one(mut self) -> anyhow::Result<Reconcile> {
+        anyhow::ensure!(
+            self.items.len() == 1,
+            "want one reconcile, got {}: {:?}",
+            self.items.len(),
+            self.warnings
+        );
+        Ok(self.items.remove(0))
+    }
+}
+
+/// What `repo list` and `sync` print with `-o json`: the items, and what they covered per
+/// connection.
 #[derive(Debug, serde::Deserialize)]
 pub struct Report<T> {
     pub items: Vec<T>,

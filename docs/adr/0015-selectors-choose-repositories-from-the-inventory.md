@@ -48,10 +48,10 @@ CLI flags (`--topic`, `--name`, `--archived`) build the same value.
 
 ## Consequences
 
-The `topic` and `archived` filters of `repo list` and `repo refresh-heads` become selectors; their
-query parameters and flags keep working. The CLI's own "skipping <connection>: no repository
-topics" line stays for `refresh-heads` across connections, where each connection is its own run
-and the API refuses a topic on a forge without them; `repo list` reports counts instead.
+The `topic` and `archived` filters of `repo list` and of head refreshes become selectors; their
+query parameters and flags keep working. The CLI's own "skipped <connection>: no repository
+topics" line stays for `sync` across connections, where each connection is its own run and the
+API refuses a topic on a forge without them; `repo list` reports counts instead.
 
 A leading `*` cannot use an index, so a name selector scans the connection's rows: microseconds at
 a few thousand repositories, not worth an index.

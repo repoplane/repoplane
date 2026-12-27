@@ -58,42 +58,46 @@ enum Command {
     /// How fresh each connection is: inventory age, active repositories, HEADs observed,
     /// HEADs never read and the oldest HEAD's age. Reads only; starts nothing.
     Status,
-    /// Bring a connection up to date, and wait for it.
+    /// Bring the inventory and the HEADs up to date, and wait for it.
     ///
-    /// `sync lab` reconciles: lists the organisation and records what exists, reading no HEAD
-    /// (rec_…). `sync lab --heads` then reads the HEAD of every repository the reconcile left
-    /// active, as one run (syn_…). `sync lab --heads --topic node` reads only the HEADs the
-    /// selector chooses in the inventory the reconcile recorded, in the same one run: the API
-    /// checks the selector before anything starts, and requests the refresh itself.
+    /// `sync` reconciles every connection (lists the organisation and records what exists),
+    /// then reads the default-branch HEAD of every repository the reconcile left active: one
+    /// run per connection (syn_…). `sync lab` does the same for one connection. A selector
+    /// (`--topic node`) reads only the HEADs it chooses; the inventory is always reconciled
+    /// whole. Across connections, a forge that cannot answer the selector (a topic on Azure
+    /// DevOps) is skipped and reported.
     ///
-    /// The run's id is printed on stderr as it starts. Exits 0 when it succeeded, 1 when it
-    /// failed, and 3 when --timeout ran out first: the run goes on, and `repoplane run wait
-    /// <id>` picks it up.
+    /// Reading HEADs is the cost: one git request per repository, against one API request per
+    /// page of 50 to 100 repositories for the reconcile. `--no-heads` only reconciles (rec_…).
+    ///
+    /// Each run's id is printed on stderr as it starts. Exits 0 when every run succeeded, 1
+    /// when one failed, and 3 when --timeout ran out first: the runs go on, and `repoplane run
+    /// wait <id>` picks one up.
     #[command(group(
         clap::ArgGroup::new("selector")
             .args(["topic", "name", "archived"])
             .multiple(true)
-            .requires("heads")
+            .conflicts_with("no_heads")
     ))]
     Sync {
-        /// The connection, by name or id.
-        connection: String,
-        /// Also read the default-branch HEADs: every active repository's, or the selector's.
+        /// One connection, by name or id; every connection without it.
+        connection: Option<String>,
+        /// Only reconcile: record what exists, read no HEAD.
         #[arg(long)]
-        heads: bool,
-        /// Only these repositories' HEADs (needs --heads). The inventory is always reconciled
-        /// whole.
+        no_heads: bool,
+        /// Only these repositories' HEADs. The inventory is always reconciled whole.
         #[command(flatten)]
         select: SelectArgs,
-        /// Print the run's id and return without waiting; `repoplane run wait <id>` waits.
+        /// Print each run's id and return without waiting; `repoplane run wait <id>` waits.
         #[arg(long = "async", id = "detach")]
         detach: bool,
-        /// How long to wait.
-        #[arg(long, default_value = "60m", value_parser = parse_duration)]
+        /// How long to wait for every run, together.
+        #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
-        /// Exit 1 unless the sync's refresh read every HEAD it chose: none unread, unfinished or
-        /// left undecided by the selector (needs --heads). The JSON `summary` says which.
-        #[arg(long, requires = "heads", conflicts_with = "detach")]
+        /// Exit 1 unless every connection's sync read every HEAD it chose: none skipped,
+        /// failed, unfinished, unread or left undecided by the selector. The JSON `summary`
+        /// says which, per connection. A sync not waited for cannot be complete.
+        #[arg(long, conflicts_with_all = ["detach", "no_heads"])]
         require_complete: bool,
     },
 }
@@ -118,10 +122,6 @@ struct AddArgs {
     /// DevOps organisation (all projects).
     #[arg(long)]
     org: String,
-    /// The workers on the connection's queue hold the token, chosen by the forge's host and the
-    /// organisation: a connection carries none.
-    #[arg(long, value_enum, default_value = "token")]
-    auth: Auth,
     /// The forge's URL. Required for Forgejo; defaults to the public service otherwise.
     #[arg(long)]
     base_url: Option<String>,
@@ -132,11 +132,6 @@ struct AddArgs {
     /// for a connection whose workers are not deployed yet.
     #[arg(long)]
     no_check: bool,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Auth {
-    Token,
 }
 
 /// Which repositories a command acts on (ADR 0015); the flags combine with AND.
@@ -182,43 +177,13 @@ enum RepoCmd {
         #[arg(long)]
         require_complete: bool,
     },
-    /// Read the default-branch HEAD of repositories: a connection's, or every connection's.
-    /// A reconcile records what exists; this reads what each repository's HEAD is now.
-    RefreshHeads {
-        #[arg(long)]
-        connection: Option<String>,
-        #[command(flatten)]
-        select: SelectArgs,
-        /// Print each refresh's id and return without waiting; `repoplane run wait <id>` waits.
-        #[arg(long = "async", id = "detach")]
-        detach: bool,
-        /// How long to wait for every refresh, together.
-        #[arg(long, default_value = "30m", value_parser = parse_duration)]
-        timeout: Duration,
-        /// Exit 1 unless every connection's refresh read every HEAD the selector chose: none
-        /// skipped, failed, unfinished, unread or left undecided. The JSON `summary` says which,
-        /// per connection. A refresh not waited for cannot be complete.
-        #[arg(long, conflicts_with = "detach")]
-        require_complete: bool,
-    },
 }
 
 #[derive(Subcommand)]
 enum RunCmd {
-    /// Show a run: a reconcile (rec_…), a head refresh (hrf_…) or a sync (syn_…).
-    Show {
-        id: String,
-        /// Wait for the run to finish, as `run wait` does.
-        #[arg(long)]
-        wait: bool,
-        /// How long --wait waits.
-        #[arg(long, default_value = "30m", value_parser = parse_duration)]
-        timeout: Duration,
-        /// Exit 1 unless the head refresh or sync read every HEAD it chose, as the command that
-        /// started it would have.
-        #[arg(long)]
-        require_complete: bool,
-    },
+    /// Show a run as it is now: a reconcile (rec_…), a head refresh (hrf_…) or a sync (syn_…).
+    /// Exits 1 if it failed, else 0, finished or not; `run wait` waits for it to end.
+    Show { id: String },
     /// Wait for a run to finish, then show it. Exits 0 if it succeeded, 1 if it failed, and 3 if
     /// it is still going when --timeout runs out; the run goes on either way. Waiting never
     /// starts a run, so a command that timed out is picked up again here, by the id it printed.
@@ -308,9 +273,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     forge: a.forge,
                     org: a.org,
                     base_url: a.base_url,
-                    auth: match a.auth {
-                        Auth::Token => AuthMode::Token,
-                    },
+                    // The workers on the connection's queue hold the token: a connection
+                    // carries none.
+                    auth: AuthMode::Token,
                     queue: a.queue,
                     skip_check: a.no_check,
                 })
@@ -331,78 +296,76 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Sync {
             connection,
-            heads,
+            no_heads,
             select,
             detach,
             timeout,
             require_complete,
         } => {
             let wait = !detach;
+            // One deadline for every run: --timeout bounds the command, not each run.
             let deadline = Deadline::after(timeout);
-            let select = Selector::from(select);
             let resume = resume.strict(require_complete);
-            if !heads {
-                let r = api.reconcile(&connection).await?;
-                let id = r.id.to_string();
-                started(&id);
-                // A status that cannot be read leaves the run as last seen: it is printed, with
-                // the command that picks it up, and the command fails.
-                let (r, lost) = if wait {
-                    let ask = |w| api.reconcile_status(&id, w);
-                    match wait_until(&id, deadline, &resume, ask, |r| r.status, r).await {
-                        Ok(now) => (now, None),
-                        Err(l) => (l.last, Some(l.error)),
-                    }
-                } else {
-                    (r, None)
-                };
-                print(out, render::reconcile(&r), &r)?;
-                if let Some(e) = lost {
-                    lost_status(&id, &e, &resume);
-                    return Ok(ExitCode::FAILURE);
-                }
-                return Ok(exit_for(r.status, wait));
-            }
-            // For the coverage row: the connection's name and forge, asked before the sync.
-            let c = api.connection(&connection).await?;
-            let asked = match api.sync(&connection, &select).await {
-                Ok(r) => {
-                    let id = r.id.to_string();
-                    started(&id);
-                    if wait {
-                        let ask = |w| api.sync_status(&id, w);
-                        match wait_until(&id, deadline, &resume, ask, |r| r.status, r).await {
-                            Ok(now) => SyncAsked::Run(Box::new(now), true),
-                            Err(l) => SyncAsked::Unavailable(
-                                Box::new(l.last),
-                                format!("{:#}", l.error),
-                                resume.command(&id),
-                            ),
-                        }
-                    } else {
-                        SyncAsked::Run(Box::new(r), false)
-                    }
-                }
-                Err(e) => match not_started(&e) {
-                    Ok(why) => SyncAsked::Refused(why),
-                    Err(u) => SyncAsked::Uncertain(u),
-                },
+            let named = connection.is_some();
+            let connections = match connection {
+                Some(c) => vec![api.connection(&c).await?],
+                None => api.connections().await?.items,
             };
-            let report = coverage::sync(Who::from(&c), asked);
+            if no_heads {
+                return reconcile_all(&api, out, &resume, connections, wait, deadline).await;
+            }
+            let select = Selector::from(select);
+            // Every connection is asked, whatever another answered: one the API refuses is
+            // reported, not the end of the command.
+            let mut asked = Vec::new();
+            for c in connections {
+                if !select.topic.is_empty() && !c.forge.caps().topics && !named {
+                    let why = format!("{} has no repository topics", c.forge);
+                    asked.push((Who::from(&c), SyncAsked::Skipped(why)));
+                    continue;
+                }
+                let a = match api.sync(&c.id.to_string(), &select).await {
+                    Ok(r) => {
+                        started(&r.id.to_string());
+                        SyncAsked::Run(Box::new(r), wait)
+                    }
+                    Err(e) => match not_started(&e) {
+                        Ok(why) => SyncAsked::Refused(why),
+                        Err(u) => SyncAsked::Uncertain(u),
+                    },
+                };
+                asked.push((Who::from(&c), a));
+            }
+            if wait {
+                for (_, a) in &mut asked {
+                    let SyncAsked::Run(r, _) = a else { continue };
+                    let id = r.id.to_string();
+                    let ask = |w| api.sync_status(&id, w);
+                    // A status that cannot be read is that connection's, not the command's:
+                    // the others are still waited for, under the same deadline.
+                    match wait_until(&id, deadline, &resume, ask, |r| r.status, (**r).clone()).await
+                    {
+                        Ok(now) => **r = now,
+                        Err(l) => {
+                            let why = format!("{:#}", l.error);
+                            *a = SyncAsked::Unavailable(Box::new(l.last), why, resume.command(&id));
+                        }
+                    }
+                }
+            }
+            let report = coverage::syncs(asked);
             warn(&report.warnings);
-            let table = report.items.first().map(render::sync).unwrap_or_default();
+            let table = report
+                .items
+                .iter()
+                .map(render::sync)
+                .collect::<Vec<_>>()
+                .join("\n");
             print(out, table, &report)?;
             return Ok(exit(report.exit(wait, require_complete)));
         }
-        Command::Run(RunCmd::Show {
-            id,
-            wait,
-            timeout,
-            require_complete,
-        }) => {
-            let deadline = wait.then(|| Deadline::after(timeout));
-            let resume = resume.strict(require_complete);
-            return show_run(&api, out, &resume, &id, deadline, require_complete).await;
+        Command::Run(RunCmd::Show { id }) => {
+            return show_run(&api, out, &resume, &id, None, false).await;
         }
         Command::Run(RunCmd::Wait {
             id,
@@ -412,73 +375,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let deadline = Deadline::after(timeout);
             let resume = resume.strict(require_complete);
             return show_run(&api, out, &resume, &id, Some(deadline), require_complete).await;
-        }
-        Command::Repo(RepoCmd::RefreshHeads {
-            connection,
-            select,
-            detach,
-            timeout,
-            require_complete,
-        }) => {
-            let wait = !detach;
-            let resume = resume.strict(require_complete);
-            let named = connection.is_some();
-            let connections = match connection {
-                Some(c) => vec![api.connection(&c).await?],
-                None => api.connections().await?.items,
-            };
-            let select = Selector::from(select);
-            // Every connection is asked, whatever another answered: one the API refuses is
-            // reported, not the end of the command.
-            let mut asked = Vec::new();
-            for c in connections {
-                if !select.topic.is_empty() && !c.forge.caps().topics && !named {
-                    let why = format!("{} has no repository topics", c.forge);
-                    asked.push((Who::from(&c), Asked::Skipped(why)));
-                    continue;
-                }
-                let a = match api.refresh_heads(&c.id.to_string(), &select).await {
-                    Ok(r) => {
-                        started(&r.id.to_string());
-                        Asked::Run(Box::new(r), wait)
-                    }
-                    Err(e) => match not_started(&e) {
-                        Ok(why) => Asked::Refused(why),
-                        Err(u) => Asked::Uncertain(u),
-                    },
-                };
-                asked.push((Who::from(&c), a));
-            }
-            if wait {
-                // One deadline for all of them: --timeout bounds the command, not each refresh.
-                let deadline = Deadline::after(timeout);
-                for (_, a) in &mut asked {
-                    let Asked::Run(r, _) = a else { continue };
-                    let id = r.id.to_string();
-                    let ask = |w| api.head_refresh_status(&id, w);
-                    // A status that cannot be read is that connection's, not the command's:
-                    // the others are still waited for, under the same deadline.
-                    match wait_until(&id, deadline, &resume, ask, |r| r.status, (**r).clone()).await
-                    {
-                        Ok(now) => **r = now,
-                        Err(l) => {
-                            let why = format!("{:#}", l.error);
-                            *a = Asked::Unavailable(Box::new(l.last), why, resume.command(&id));
-                        }
-                    }
-                }
-            }
-            let report = coverage::refresh(asked);
-            warn(&report.warnings);
-            let mut table = String::new();
-            for r in &report.items {
-                if !table.is_empty() {
-                    table.push('\n');
-                }
-                table.push_str(&render::head_refresh(&r.connection_name, r));
-            }
-            print(out, table, &report)?;
-            return Ok(exit(report.exit(wait, require_complete)));
         }
         Command::Repo(RepoCmd::List {
             connection,
@@ -516,6 +412,98 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `sync --no-heads` prints with `-o json`: the reconciles, and the same lines as on
+/// stderr.
+#[derive(serde::Serialize)]
+struct Reconciles {
+    items: Vec<repoplane_proto::api::Reconcile>,
+    warnings: Vec<String>,
+}
+
+/// `sync --no-heads`: a reconcile per connection, each asked whatever another answered, then
+/// waited for under one deadline. Exits 1 when one failed, could not be started or could not
+/// be read, else 3 when one is still going after waiting, else 0.
+async fn reconcile_all(
+    api: &Client,
+    out: Output,
+    resume: &Resume,
+    connections: Vec<repoplane_proto::api::Connection>,
+    wait: bool,
+    deadline: Deadline,
+) -> anyhow::Result<ExitCode> {
+    let mut warnings = Vec::new();
+    let mut failed = false;
+    let mut runs = Vec::new();
+    if connections.is_empty() {
+        warnings.push("no connection: nothing was reconciled".to_string());
+    }
+    for c in &connections {
+        match api.reconcile(&c.id.to_string()).await {
+            Ok(r) => {
+                started(&r.id.to_string());
+                runs.push(r);
+            }
+            Err(e) => {
+                failed = true;
+                warnings.push(match not_started(&e) {
+                    Ok(why) => format!("no reconcile for {}: {why}", c.name),
+                    Err(u) => coverage::uncertain(&Who::from(c), "reconcile", &u),
+                });
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for r in runs {
+        if !wait {
+            items.push(r);
+            continue;
+        }
+        let id = r.id.to_string();
+        let ask = |w| api.reconcile_status(&id, w);
+        match wait_until(&id, deadline, resume, ask, |r| r.status, r).await {
+            Ok(now) => items.push(now),
+            Err(l) => {
+                failed = true;
+                warnings.push(format!(
+                    "could not read the status of {id}: {:#}; `{}` picks it up",
+                    l.error,
+                    resume.command(&id)
+                ));
+                items.push(l.last);
+            }
+        }
+    }
+    for r in &items {
+        if r.status == RunStatus::Failed {
+            failed = true;
+            let e = r.error.as_deref().unwrap_or("failed");
+            warnings.push(format!("{} failed: {e}", r.id));
+        }
+    }
+    warn(&warnings);
+    let table = items
+        .iter()
+        .map(render::reconcile)
+        .collect::<Vec<_>>()
+        .join("\n");
+    print(
+        out,
+        table,
+        &Reconciles {
+            items: items.clone(),
+            warnings,
+        },
+    )?;
+    let unfinished = wait && items.iter().any(|r| !r.status.is_terminal());
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else if unfinished {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn exit_for(status: RunStatus, waited: bool) -> ExitCode {
@@ -961,7 +949,7 @@ mod tests {
         }
     }
 
-    /// Several runs share one deadline, as `repo refresh-heads` across connections does: once
+    /// Several runs share one deadline, as `sync` across connections does: once
     /// the first has spent it, every other asks without waiting, and no ask waits past what is
     /// left.
     #[tokio::test]
@@ -1052,16 +1040,18 @@ mod tests {
         let cli =
             Cli::try_parse_from(["repoplane", "run", "wait", id, "--timeout", "30m"]).unwrap();
         assert!(matches!(cli.command, Command::Run(RunCmd::Wait { .. })));
-        let cli = Cli::try_parse_from(["repoplane", "run", "show", id, "--wait"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Run(RunCmd::Show { wait: true, .. })
-        ));
+        let cli = Cli::try_parse_from(["repoplane", "run", "show", id]).unwrap();
+        assert!(matches!(cli.command, Command::Run(RunCmd::Show { .. })));
+        for gone in ["--wait", "--timeout", "--require-complete"] {
+            assert!(
+                Cli::try_parse_from(["repoplane", "run", "show", id, gone, "1m"]).is_err(),
+                "run show {gone}: run wait waits"
+            );
+        }
         assert!(Cli::try_parse_from(["repoplane", "reconcile", "show", id]).is_err());
     }
 
-    /// A refresh not waited for cannot be complete: --require-complete refuses --async, and a
-    /// sync's needs --heads.
+    /// A sync not waited for cannot be complete, nor one that reads no HEAD.
     #[test]
     fn require_complete_parses() {
         Cli::try_parse_from([
@@ -1073,64 +1063,70 @@ mod tests {
             "--require-complete",
         ])
         .unwrap();
-        Cli::try_parse_from(["repoplane", "repo", "refresh-heads", "--require-complete"]).unwrap();
-        let bad: [&[&str]; 4] = [
-            &["repo", "refresh-heads", "--async", "--require-complete"],
-            &["repo", "refresh-heads", "--wait"],
-            &["sync", "lab", "--require-complete"],
-            &["sync", "lab", "--heads", "--async", "--require-complete"],
+        let bad: [&[&str]; 3] = [
+            &["sync", "--async", "--require-complete"],
+            &["sync", "lab", "--no-heads", "--require-complete"],
+            &["repo", "refresh-heads", "--require-complete"],
         ];
         for args in bad {
             let argv = std::iter::once(&"repoplane").chain(args);
             assert!(Cli::try_parse_from(argv).is_err(), "{args:?}");
         }
-        Cli::try_parse_from(["repoplane", "sync", "lab", "--heads", "--require-complete"]).unwrap();
+        Cli::try_parse_from(["repoplane", "sync", "--require-complete"]).unwrap();
+        Cli::try_parse_from(["repoplane", "sync", "lab", "--require-complete"]).unwrap();
         Cli::try_parse_from(["repoplane", "run", "wait", "syn_x", "--require-complete"]).unwrap();
-        Cli::try_parse_from(["repoplane", "run", "show", "hrf_x", "--require-complete"]).unwrap();
     }
 
-    /// `sync` waits unless --async; a selector reads HEADs, so it needs --heads.
+    /// `sync` reads HEADs and waits unless told otherwise; a selector chooses HEADs, so it
+    /// cannot go with --no-heads.
     #[test]
     fn sync_modes_parse() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(["repoplane", "sync"].iter().chain(args)).map(|c| c.command)
         };
         let Ok(Command::Sync {
-            heads: false,
+            connection: None,
+            no_heads: false,
             detach: false,
+            timeout,
             ..
-        }) = parse(&["lab"])
+        }) = parse(&[])
         else {
-            panic!("sync lab");
+            panic!("sync");
         };
+        assert_eq!(timeout, Duration::from_secs(1800));
         let Ok(Command::Sync {
-            heads: true,
+            connection: Some(c),
+            no_heads: true,
             detach: true,
             ..
-        }) = parse(&["lab", "--heads", "--async"])
+        }) = parse(&["lab", "--no-heads", "--async"])
         else {
-            panic!("sync lab --heads --async");
+            panic!("sync lab --no-heads --async");
         };
+        assert_eq!(c, "lab");
         let Ok(Command::Sync { select, .. }) =
-            parse(&["lab", "--heads", "--topic", "node", "--archived", "false"])
+            parse(&["lab", "--topic", "node", "--archived", "false"])
         else {
-            panic!("sync lab --heads --topic node");
+            panic!("sync lab --topic node");
         };
         assert_eq!(select.topic, ["node"]);
+        for selector in [
+            &["--topic", "node"],
+            &["--name", "*-api"],
+            &["--archived", "true"],
+        ] {
+            let args: Vec<&str> = ["lab", "--no-heads"]
+                .iter()
+                .chain(selector)
+                .copied()
+                .collect();
+            assert!(parse(&args).is_err(), "{args:?}: a selector chooses HEADs");
+        }
+        assert!(parse(&["--topic", "node", "--async"]).is_ok());
+        assert!(parse(&["lab", "--heads"]).is_err(), "HEADs are the default");
         assert!(
-            parse(&["lab", "--topic", "node"]).is_err(),
-            "a selector needs --heads"
-        );
-        assert!(parse(&["lab", "--name", "*-api"]).is_err());
-        assert!(parse(&["lab", "--archived", "true"]).is_err());
-        assert!(
-            parse(&["lab", "--heads", "--topic", "node", "--async"]).is_ok(),
-            "a targeted sync is one run, which need not be waited for"
-        );
-        assert!(parse(&["lab", "--async"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["repoplane", "connection", "sync", "lab"]).is_err()
-                && Cli::try_parse_from(["repoplane", "connection", "reconcile", "lab"]).is_err(),
+            Cli::try_parse_from(["repoplane", "repo", "refresh-heads"]).is_err(),
             "replaced by sync"
         );
     }
@@ -1146,8 +1142,6 @@ mod tests {
             "lab",
             "--org",
             "acme-services",
-            "--auth",
-            "token",
             "--base-url",
             "http://localhost:3000",
         ])
@@ -1171,16 +1165,6 @@ mod tests {
         ])
         .unwrap();
         Cli::try_parse_from(["repoplane", "sync", "lab"]).unwrap();
-        Cli::try_parse_from([
-            "repoplane",
-            "repo",
-            "refresh-heads",
-            "--connection",
-            "lab",
-            "--topic",
-            "node",
-            "--async",
-        ])
-        .unwrap();
+        Cli::try_parse_from(["repoplane", "sync", "--topic", "node", "--async"]).unwrap();
     }
 }
