@@ -254,7 +254,9 @@ coverage. `complete` is every target covered, with no unselected repository.
 | 4 | `--fail-on-violation` and at least one confirmed `fail` |
 
 When several apply, the first in this order wins: operational failure (1), timeout (3),
-incomplete under `--require-complete` (1), violation (4). Without `--fail-on-violation` a failing
+incomplete under `--require-complete` (1), violation (4). `--fail-on-violation` decides the exit
+code once the scans have finished; it never stops early, so one run reports every violation (and
+the scan runs on the server anyway: a client that left would not stop it). Without `--fail-on-violation` a failing
 rule is reported, not an error of the command, so CI chooses. `run show/wait scn_…` accept both
 flags, and the resume hint carries both, as `--require-complete` is carried today.
 
