@@ -1,32 +1,39 @@
 # Check rules: design draft
 
-**Status:** Draft · 2026-12-25. Not a decision yet. The decisions it settles become ADRs once
-accepted; the open questions at the end need an answer first.
+**Status:** Draft · 2026-12-27 (revised after the PR #36 review). Not a decision yet. The
+decisions it settles become ADRs once accepted.
 
 ## What it is for
 
 The inventory says *what exists* and the HEADs say *which commit each default branch is at*. Check
 rules add *what is true of that commit*: "every `node` service has a `CODEOWNERS`", "every
-`*-starter` pins Node 22 in `package.json`", "no repository commits a `.env`". This is the
-ground campaigns stand on (`README.md`: "fleet changes verified by re-evaluation rather than by
-counting merged pull requests"): a campaign has converged when its rule passes at each target's
-new HEAD.
+`*-starter` declares a Node 22 engine in `package.json`", "no repository commits a `.env`". This
+is the ground campaigns stand on (`README.md`: "fleet changes verified by re-evaluation rather
+than by counting merged pull requests"): a campaign has converged when its rule passes at each
+target's new HEAD.
 
-Three properties make a result worth trusting, and the design keeps all three:
+Three things are kept apart, because mixing them is where false claims come from:
 
-1. **A result names its revision.** A verdict is about one commit SHA and one version of the
-   rule, never about "the repository". A result whose SHA is not the current HEAD is history,
-   not the current state.
-2. **Coverage is reported, never assumed**, as for `repo list` and `refresh-heads`: a check
-   that could not be evaluated, or a repository the selector could not decide, keeps the answer
-   from being complete.
-3. **Source code never leaves the worker's network** (`architecture.md`, Level 1). The worker
-   reads the files; the API, which may be hosted, stores verdicts only.
+- **Rule**: what should be true. Versioned; a version never changes once recorded.
+- **Result**: what one rule version said about one revision of one repository. Reusable by any
+  later scan that observes the same revision.
+- **Scan**: what one operation established across the fleet it selected: per target, what it
+  observed, what it evaluated or reused, and what it could not establish.
+
+The guarantee: **every compliance claim is backed by a result at an identified revision, and
+anything a scan could not establish is visible as incomplete.** Two corollaries:
+
+1. **Coverage and compliance are separate numbers.** A fully evaluated fleet can be
+   non-compliant; a partially evaluated fleet is never reported as compliant.
+2. **Source code and its values never leave the worker's network** (`architecture.md`, Level
+   1). The worker reads the files; the API, which may be hosted, stores verdicts and reason codes
+   only.
 
 ## Rules
 
-A rule is data, not code: a selector (ADR 0015) and one check from a fixed set. Rules are kept
-by the API, versioned, and applied from YAML so they can live in a repository and be reviewed:
+A rule is data, not code: a selector (ADR 0015) and one check from a fixed set. Rules are
+individual objects, applied in batches from YAML so they can live in a repository and be
+reviewed:
 
 ```yaml
 - id: codeowners
@@ -34,17 +41,17 @@ by the API, versioned, and applied from YAML so they can live in a repository an
   select: { topic: service, archived: false }
   check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS, docs/CODEOWNERS] }
 
-- id: node-22
-  description: Starters pin Node 22.
+- id: node-engine-22
+  description: Starters declare a Node 22 engine (22, 22.x, ^22 or ~22.n).
   select: { name: "*-starter" }
-  check: { json: package.json, at: engines.node, matches: '^(\^|>=|~)?22(\.|$)' }
+  check: { json: package.json, at: engines.node, matches: '^(\^|~)?22(\.|$)' }
 
 - id: no-dotenv
   select: {}
   check: { file: absent, glob: "**/.env" }
 ```
 
-The checks in v1:
+The checks, of which the first slice ships only the first row:
 
 | Check | Passes when |
 |---|---|
@@ -52,10 +59,7 @@ The checks in v1:
 | `content: matches` / `content: absent` | the file at `path` has / has no line matching a regex |
 | `json` / `yaml` / `toml` at a path | the value at `at` exists, equals `equals`, or matches `matches` |
 
-Each check returns **pass**, **fail**, or **error** (the revision could not be read, a file is over
-the size limit, a document does not parse). A fail or error carries a short message the *rule*
-writes ("package.json engines.node is \"18.x\""), quoting at most the value it compared, never
-a file.
+Version ranges (semver) are not a check; a later one if needed.
 
 **Why no scripts.** The worker holds the forge tokens (ADR 0014). A rule that runs code there runs
 with them; on Hybrid, whoever can write rules in the hosted API could run code inside the
@@ -63,138 +67,252 @@ customer's network. A fixed set of checks is safe to accept from the API. If a c
 the next step is a sandboxed evaluator (WebAssembly with no network and no filesystem but the
 tree), decided then.
 
-**Versions.** A rule's version is a digest of its canonical form plus the evaluator's version
-(the worker's check engine). Editing a rule, or a worker release that changes what a check
-means, makes earlier results history. The selector is not in the digest: narrowing it changes
-which repositories are checked, not a verdict.
+**Versions.** `rule_versions` are immutable rows: the canonical check, its digest, the selector
+and description as applied, and the **evaluator version** (`1` to start). The digest covers the
+canonical check and the evaluator version, not the selector or the description: narrowing a
+selector changes which repositories are checked, not a verdict, so results stay reusable. A
+worker refuses a check whose evaluator version it does not implement (the target is
+`error: evaluator_unsupported`, never a guess). A bug fix that changes what a check means bumps
+the evaluator version, which makes earlier results history.
 
-## Results
+**Applying and deleting.** `rule apply -f` creates or updates the rules in the file and leaves
+the others alone; `--prune` (opt in) deletes the rules the file does not name; `rule delete <id>`
+deletes one. A deleted rule keeps its versions, so the scans that used them still read.
 
-```text
-check_results (organization_id, rule_id, rule_digest, repository_id, sha,
-               verdict pass|fail|error, message, scan_id, evaluated_at)
-unique (rule_digest, repository_id, sha)
-```
-
-- **The current verdict** for a rule and a repository is the result for the rule's current
-  digest at the repository's recorded HEAD. Without one it is **stale** (a result at another
-  SHA or digest exists) or **unchecked** (none ever). The same counts as the coverage model:
-  `complete` means every selected repository has a current verdict.
-- **Results are kept** as history, as runs are: "when did this start failing" is a query.
-  Retention is an open question.
-- **An empty repository** has no commit. It is evaluated as the empty tree (`file: exists`
-  fails, `file: absent` passes) and recorded with a null SHA, so it is covered rather than
-  forever unchecked.
-
-## Scans
-
-A scan is a run like the others (`scn_…`, a Temporal workflow, ADR 0012) that evaluates a set of
-rules over the repositories their selectors choose:
+## Results and scans
 
 ```text
-ScanWorkflow
-  start_scan          targets frozen when the scan is requested (ADR 0015): per rule, its
-                      selection and its unknown count, from one read of the inventory
-  RefreshHeadsWorkflow  over the union of targets, as a child (ADR 0011: a scan reads its own
-                      HEADs rather than trusting old ones)
-  plan_scan           per target: which of its rules have no result at (digest, HEAD); a
-                      target with none missing is not fetched at all
-  EvaluateWorkflow    children of at most 1,000 targets (ADR 0013), one `evaluate` activity
-                      per target with the rules it needs, all at once
-  record_results      per slice, idempotent on (rule_digest, repository_id, sha)
-  finish_scan
+rules          (id, organization_id, name, current_version, deleted_at)
+rule_versions  (id, rule_id, digest, evaluator_version, check, selector, description, created_at)
+check_results  (id, rule_version_id, repository_id, revision, verdict pass|fail,
+                reason, path, location, evaluated_at)
+               unique (rule_version_id, repository_id, revision)
+scans          (id, organization_id, connection_id, status, force, requested_at, finished_at)
+scan_rules     (scan_id, rule_version_id, selected, unselected)   -- frozen at start
+scan_targets   (scan_id, rule_version_id, repository_id,
+                observation, observed_revision, evaluated_revision,
+                outcome, result_id, cached, reason)
+               primary key (scan_id, rule_version_id, repository_id)
 ```
 
-**Re-evaluation is cheap.** A repository whose HEAD did not move costs one `ls-remote` and no
-fetch: its results stand. A scan of a thousand repositories after a quiet week fetches only those
-that changed. This is what makes "verify by re-evaluation" affordable for campaigns.
+**Revisions are never null.** `revision` is a commit SHA or the literal `empty` (a repository
+confirmed to have no commits). A target whose HEAD could not be established has no revision and
+no result: it is an observation outcome, below, not a row in `check_results`.
+
+**Only pass and fail are results.** An `error` (fetch timeout, file over the size limit, a
+document that does not parse, an unsupported evaluator) is an outcome of the scan target, never
+cached: the next scan tries again. Deterministic errors could be cached later if retrying them
+costs too much; not now.
+
+**Observation outcomes.** A scan does not trust `repositories.head_sha`: a refresh keeps the
+last known HEAD of a repository it could not read, and that HEAD may be passing while the
+repository no longer is. Each scan target records its own observation:
+
+| Observation | Meaning | Evaluate or reuse |
+|---|---|---|
+| `observed` | the branch is at a SHA, read by this scan | yes |
+| `empty` | the remote has no refs at all | yes, as the empty tree |
+| `unread` | the forge refused or did not answer | no |
+| `missing_branch` | the remote has refs, but not the recorded default branch | no |
+| `superseded` | the fetch found a different SHA than the observation | no (see below) |
+| `inaccessible` | the repository is gone or the token cannot see it | no |
+
+Only `observed` and `empty` lead to a result. Every other outcome leaves the target
+**incomplete** in this scan, whatever earlier scans found.
+
+Telling `empty` from `missing_branch` needs the ls-remote to ask for `HEAD` as well as the branch
+(`git ls-remote --symref <url> HEAD refs/heads/<branch>`, still one request): the branch found
+→ `observed`; HEAD resolves to another branch → `missing_branch`; nothing at all → `empty`. Today
+`git.rs` answers `Ok(None)` for both, and a renamed `main` with a `.env` on `trunk` would pass
+`file: absent` as an empty tree. The refresh adapter gains the distinction for scans and refreshes
+alike.
+
+**Target outcome**, per (scan, rule version, repository): `pass`, `fail` (with `result_id`, and
+`cached` when reused), `error` (with a reason code), or the observation when it was not
+`observed`/`empty`. `unchecked` is the target a scan never reached (cancelled, or its connection
+failed).
+
+**The current verdict** shown by `repo list --rule` is the latest finished scan's target outcome
+for the rule's current version, marked **stale** when the repository's HEAD has been seen to move
+since, or the rule has a newer version. A repository whose latest scan left it `unread` shows
+`unread`, not the pass it had before.
+
+**History is reproducible.** A finished scan reads from its own `scan_rules` and `scan_targets`
+and the immutable `rule_versions` and `check_results` they point to: later rule edits, reconciles
+and scans change nothing about it. "When did this start failing", "last verified", "evaluated
+versus cached" are queries on `scan_targets`. Retention: keep everything until the volume says
+otherwise; `scan_targets` is the table that grows (one row per rule and target per scan).
+
+## The scan workflow
+
+**One scan per connection**, as a head refresh is: the workflow runs on one connection's worker
+queue, and a failing connection does not touch the others. `repoplane check` submits one scan per
+connection a rule selects from and reports them together, as `repo refresh-heads` does; each
+`scn_` id is waitable on its own.
+
+```text
+ScanWorkflow (scn_…, ADR 0012)
+  start_scan      freeze, in one transaction: the rules' current versions, and per rule its
+                  selection and unselected count from one read of the inventory (ADR 0015).
+                  A connection never reconciled has no inventory: the scan finishes at once,
+                  every rule incomplete with reason inventory_unknown.
+  observe         ls-remote per distinct target (the union over rules), as the refresh does and
+                  under its limits; writes each target's observation. Also records the HEADs
+                  through the normal refresh path, with its observation-ordering safeguards.
+  plan            per target: the rule versions with no result at the observed revision
+                  (all of them with --force); targets with none are marked cached, not fetched.
+  evaluate        EvaluateWorkflow children of at most 1,000 targets (ADR 0013), one `evaluate`
+                  activity per target with the rules it needs.
+  record          per slice, idempotent: results on their unique key, targets on their primary
+                  key, so a repeated activity changes nothing.
+  finish_scan     counts per rule; the scan fails only when no target could be observed at all.
+```
+
+**Frozen means frozen.** A rule edited mid-scan gets a new version; this scan keeps evaluating the
+version it froze. The plan and the evaluate inputs carry rule version ids and their definitions,
+never "the current rule".
+
+**Payload size.** A child's input carries each distinct rule definition once and, per target,
+indices into that list. A scan accepts at most 100 rules and 4 KB per canonical check, and a slice
+is cut at 1,000 targets or about 1 MB of input, whichever comes first, under Temporal's 2 MB
+payload limit.
 
 **`evaluate` on the worker:**
 
-1. Fetch the default branch at depth 1 into the worker's cache (below), with `--filter=blob:none`
-   where the forge supports partial clone: the commit and its trees only.
-2. Compare the fetched commit with the HEAD the refresh read. If the branch moved in between,
-   evaluate what was fetched and say so: results are keyed by the SHA actually evaluated, never
-   by the one expected.
-3. List the tree once, decide which blobs the rules need (paths and globs), fetch those blobs in
-   one request, and read them with `git cat-file`. Nothing is checked out.
-4. Return the verdicts: per rule, verdict and message. No file content crosses the activity
-   boundary, so none reaches Temporal's history or the API.
+1. Fetch the default branch at depth 1 into a scratch bare repository (no blob filtering in the
+   first slice; partial clone is an optimisation to measure first).
+2. If the fetched commit is not the observed SHA, the branch moved between observe and fetch.
+   Evaluate what was fetched and record the result at the fetched SHA (it is true evidence about
+   that commit, and the next scan will find it), but the target's outcome is `superseded`:
+   incomplete in this scan. No silent advance of the recorded HEAD; no retry in the first slice.
+3. List the tree, read the blobs the rules need with `git cat-file`, nothing checked out, each
+   file capped at 1 MB; a fetch has a timeout and a byte budget.
+4. Return per rule a verdict and **structured evidence** only: a reason code, and the path and
+   location the rule itself named.
 
-**The cache is a cache.** A bare repository per (connection, repository id) on the worker's
-disk, bounded in size, evicted least-recently-used. Any worker may evaluate any target; a miss
-fetches again. Nothing depends on what the cache holds: it saves bytes, not correctness.
+**Evidence, not content.** The rule may name a path or a key; the file's content may be a secret.
+So the evaluator returns, for example:
 
-**Cost.** About three git requests per repository evaluated (tree, blobs, and the refresh's
-`ls-remote`) against one for a HEAD refresh; on gitlab.com Free (100 git requests a minute) a
-full scan of 2,000 changed repositories takes about an hour, a re-scan of an unchanged fleet
-about 20 minutes. The existing rate-limit handling applies unchanged.
+```json
+{ "verdict": "fail", "reason": "value_mismatch", "path": "package.json", "location": "engines.node" }
+```
 
-**Limits.** Each file read is capped (1 MB), each fetch has a timeout and a byte budget, and a
-target that exceeds one gets **error** for the rules that needed it, not a failed scan. A scan
-fails only as a refresh does: when no target could be read at all, which is a token's problem.
+and never the value compared, a matching line, a parser error (they quote the input), or git's
+stderr (it can carry URLs and paths). Human messages are generated from the reason code by the
+CLI. Detailed diagnostics stay in the worker's own log, at debug level. Only this evidence crosses
+the activity boundary, so only it reaches Temporal's history and the API.
+
+**Re-evaluation is cheap.** A repository whose HEAD did not move costs one `ls-remote` and no
+fetch. After a quiet week, a scan of a thousand repositories fetches only those that changed.
+
+**Cost.** About two git requests per repository evaluated (`ls-remote` and the fetch) against one
+for a head refresh; on gitlab.com Free (100 git requests a minute) a full scan of 2,000 changed
+repositories takes about 40 minutes, a re-scan of an unchanged fleet about 20. The existing
+rate-limit handling applies unchanged.
 
 ## API and CLI
 
 ```text
-PUT  /v1/rules                      apply a set of rules (YAML or JSON); returns what changed
-GET  /v1/rules[/{id}]               rules, with their digest and selector
-POST /v1/scans                      { rules: [ids] | all, connection? }; the selection is each rule's
-GET  /v1/scans/{id}?wait=           the scan, with per-rule counts
-GET  /v1/repositories?rule=…&verdict=fail|error|stale|unchecked
+PUT    /v1/rules                 apply rules (YAML or JSON), ?prune=true; returns what changed
+GET    /v1/rules[/{id}]          rules with their current version
+DELETE /v1/rules/{id}
+POST   /v1/scans                 { connection, rules: [ids] | all, force }
+GET    /v1/scans/{id}?wait=      the scan with per-rule counts
+GET    /v1/repositories?rule=…&verdict=pass|fail|error|stale|unchecked|unread
 ```
 
 ```console
-$ repoplane rule apply -f rules.yaml
-$ repoplane check                          # scan every rule, wait, report
-$ repoplane check --rule node-22 --require-complete -o json
+$ repoplane rule apply -f rules.yaml [--prune]
+$ repoplane rule list
+$ repoplane rule show codeowners
+$ repoplane check                                    # every rule, every connection, wait
+$ repoplane check --rule codeowners --force          # ignore cached results
+$ repoplane check --require-complete --fail-on-violation -o json
 $ repoplane repo list --rule codeowners --verdict fail
+$ repoplane run wait scn_… --require-complete --fail-on-violation
 ```
 
-`check` waits by default (`--async` to return) and prints the same
-`{items, summary, warnings}` report as `refresh-heads`, with a row per rule and connection:
-pass/fail/error counts, unselected, and unchecked. Exit codes keep their meaning (1 a run failed,
-3 a wait ran out, 1 under `--require-complete` when not complete). **A rule that fails is not
-an error of the command:** it is reported, and exits 2 only with `--fail-on-violation`, so CI can
-choose. `run wait scn_…` picks a scan up like any run.
+`check` waits by default (`--async` to return) and prints the `{items, summary, warnings}`
+report, with a row per rule and connection:
+
+```text
+RULE        CONNECTION  SELECTED  PASS  FAIL  ERROR  INCOMPLETE  EVALUATED  CACHED  COVERAGE  COMPLIANT
+codeowners  lab               80    72     5      1           2         10      68     77/80      72/77
+```
+
+Coverage is targets with a pass or a fail over the selection; compliance is passes over that
+coverage. `complete` is every target covered, with no unselected repository.
+
+**Exit codes.** Clap already uses 2 for usage errors, so a violation gets its own code:
+
+| Exit | Meaning |
+|---|---|
+| 0 | success |
+| 1 | a run failed, a request failed, or `--require-complete` and not complete |
+| 2 | invalid arguments (clap) |
+| 3 | a wait ran out |
+| 4 | `--fail-on-violation` and at least one confirmed `fail` |
+
+When several apply, the first in this order wins: operational failure (1), timeout (3),
+incomplete under `--require-complete` (1), violation (4). Without `--fail-on-violation` a failing
+rule is reported, not an error of the command, so CI chooses. `run show/wait scn_…` accept both
+flags, and the resume hint carries both, as `--require-complete` is carried today.
 
 ## What changes elsewhere
 
-- **The worker** gains `evaluate` and a cache directory (a size setting). It keeps holding the
-  tokens and never touches the database (ADR 0001).
-- **Parked items** in `TODO.md` move up. A scan's refresh is the same 6,600-target limit, so
-  "each slice reads its own targets" is needed before scans of large fleets. GraphQL HEADs for
-  GitLab stay parked: a scan's cost is its fetches, not its `ls-remote`s.
-- **Selectors** gain `connection` (already in ADR 0015's table, not yet implemented) when a rule
-  set spans connections.
+- **The worker** gains `evaluate` and a scratch directory. It keeps holding the tokens and never
+  touches the database (ADR 0001).
+- **The git adapter** distinguishes `empty` from `missing_branch` (above), for head refreshes too.
+- **Parked items** in `TODO.md` move up: a scan observes under the same 6,600-target limit as a
+  refresh, so "each slice reads its own targets" is needed before scans of large fleets. GraphQL
+  HEADs for GitLab stay parked: a scan's cost is its fetches.
+- **Selectors** gain `connection` (in ADR 0015's table, not implemented) once a rule should apply
+  to one connection only; until then a rule applies to every connection.
 
-## Open questions
+## Decided in review, open after
 
-1. **Partial clone per forge.** `--filter=blob:none` and fetching blobs by id work on GitHub
-   and GitLab; Azure DevOps and Forgejo need checking on the sandboxes. Without it, depth 1
-   fetches every blob of the tree: fine for most services, not for a repository with large
-   files. Fallback order: partial clone, else depth 1, else error with the reason.
-2. **Is the evaluator version per worker?** Workers of two versions on one queue could evaluate
-   the same (rule, SHA) differently. Options: the digest includes the worker's evaluator version
-   and results are per version (simple, duplicates work during a rollout), or the API pins one
-   evaluator version per rule set (strict, needs a handshake).
-3. **Retention** of `check_results`: keep all (a few rows per repository per change), or keep the
-   last N per (rule, repository).
-4. **Rule ownership**: rules applied as one set per organisation (`apply` replaces the set, as
-   `kubectl apply --prune`), or each rule its own object. One set is simpler and matches GitOps.
-5. **Scheduling**: scans on demand only in v1, or a schedule in the API (a Temporal schedule)?
-   On demand plus CI is enough to start.
-6. **Webhooks** (ADR 0010) would make re-evaluation immediate on push; out of scope here, and
-   nothing in this design blocks them.
+Decided: individual rules with batch apply and opt-in prune; evaluator version from day one; no
+blob filtering or persistent worker cache until cold-fetch costs are measured; results and scan
+history in separate tables, all kept; no schedules and no webhooks in v1 (on demand plus CI);
+no scripts.
+
+Still open:
+
+1. **Partial clone per forge** (`--filter=blob:none` on Azure DevOps and Forgejo), when a fleet
+   with large repositories makes it worth measuring.
+2. **Superseded targets**: retry once inside the scan, or leave them to the next scan, once we see
+   how often a busy fleet hits it.
+3. **Deterministic errors**: cache "does not parse" at a revision if re-fetching it every scan
+   costs too much.
 
 ## Proposed first slice
 
-One branch, end to end, small enough to review:
+One branch, end to end:
 
-1. `file: exists` / `file: absent` only, depth-1 fetch without partial clone.
-2. Rules applied from YAML as one set; digest without the evaluator version (open question 2
-   decided before a second check type ships).
-3. `ScanWorkflow` with the refresh, plan and evaluate steps; results keyed as above.
-4. `repoplane check` with the coverage report; `repo list --rule --verdict`.
-5. e2e on local and the sandboxes: a rule that passes everywhere, one that fails on a known
-   repository from `fleet.lock.json`, and a re-scan with no push that fetches nothing.
+1. `file: exists` / `file: absent` only; depth-1 fetch; evaluator version 1.
+2. The tables above, `rule apply/list/show/delete`, `--prune`.
+3. The observation outcomes, including `empty` versus `missing_branch` in the git adapter.
+4. `ScanWorkflow` per connection with observe, plan, evaluate, record; `--force`.
+5. `repoplane check` with coverage and compliance, exit codes 0–4, `repo list --rule --verdict`,
+   `run show/wait scn_…` with both flags.
+
+Regression scenarios, in e2e or store tests as fits:
+
+| Scenario | Expected |
+|---|---|
+| Unchanged HEADs and rules, second scan | zero fetches, every target `cached` |
+| One repository pushed | one fetch |
+| Selector narrowed | results reused |
+| Check edited | new version; earlier results not reused |
+| Fetch times out | `error`; evaluated again next scan |
+| Previously passing repository becomes unreadable | `unread`, incomplete, `repo list` shows `unread` |
+| Default branch renamed after reconcile | `missing_branch`, incomplete |
+| Empty repository | `empty`, deterministic verdict; first push after reconcile → `observed` |
+| HEAD moves between observe and fetch | `superseded`, incomplete, result kept at the fetched SHA |
+| Rule edited during a scan | the scan keeps its frozen version |
+| Rule deleted after a scan | the scan still reads |
+| Activity retried | no duplicate rows |
+| One of two connections unavailable | the other's results kept, `complete: false` |
+| Scan before the first reconcile | finishes at once, `inventory_unknown` |
+| Invalid arguments vs violation | exit 2 vs exit 4 |
+| A `json` rule on a secret value (later check type) | the value never reaches the API |
