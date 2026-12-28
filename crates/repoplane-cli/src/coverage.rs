@@ -5,7 +5,7 @@
 //!
 //! | Situation                                    | Status               |
 //! |----------------------------------------------|----------------------|
-//! | No connection at all                         | nothing to cover: not complete |
+//! | No connection at all                         | nothing covered: not complete, exit 1 |
 //! | A connection never reconciled                | `unknown`            |
 //! | A reconciled inventory, empty                | `complete`           |
 //! | A selector that matches nothing              | `complete`           |
@@ -158,7 +158,8 @@ impl HasStatus for Coverage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Ok,
-    /// 1: a run failed or could not be started, or its status could not be read.
+    /// 1: a run failed or could not be started, or its status could not be read; or there was
+    /// no connection, so nothing was done.
     Failed,
     /// 3: a run still going when the wait ran out.
     Unfinished,
@@ -196,10 +197,11 @@ impl<T, C: HasStatus> Report<T, C> {
         self.summary.complete
     }
 
-    /// Failures first, then a wait that ran out, then --require-complete.
+    /// Failures first (no connection at all is one: nothing was done), then a wait that ran
+    /// out, then --require-complete.
     pub fn exit(&self, waited: bool, require_complete: bool) -> Exit {
         let has = |s: Status| self.summary.connections.iter().any(|c| c.status() == s);
-        if has(Status::Failed) || has(Status::Unavailable) {
+        if self.summary.connections.is_empty() || has(Status::Failed) || has(Status::Unavailable) {
             Exit::Failed
         } else if waited && has(Status::Pending) {
             Exit::Unfinished
@@ -881,17 +883,22 @@ mod tests {
         assert_eq!(detached.exit(false, true), Exit::Incomplete);
     }
 
-    /// No connection covers nothing, and a connection never reconciled has an unknown
+    /// No connection covers nothing, and exits 1; a connection never reconciled has an unknown
     /// inventory; an empty inventory that was reconciled, and a selector that matches nothing in
     /// one, are complete.
     #[test]
     fn empty_and_unknown_inventories() {
         let none = list(&[], Vec::new(), BTreeMap::new());
         assert!(!none.complete());
-        assert_eq!(none.exit(false, true), Exit::Incomplete);
+        assert_eq!(none.exit(false, true), Exit::Failed);
         assert!(none.warnings.iter().any(|w| w.contains("no connection")));
         let none = report(Vec::<(Who, Asked<HeadRefresh>)>::new());
         assert!(!none.complete());
+        assert_eq!(none.exit(true, false), Exit::Failed);
+        assert_eq!(
+            list(&[], Vec::new(), BTreeMap::new()).exit(false, false),
+            Exit::Failed
+        );
 
         let mut fresh = conn("fresh", ForgeKind::Github);
         fresh.last_reconciled_at = None;

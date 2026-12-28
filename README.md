@@ -167,7 +167,7 @@ row and no item:
 A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one
 read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
 reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all,
-`complete` is false. The warnings are the lines the command also prints on stderr. A command
+`complete` is false and the command exits 1: nothing was done. The warnings are the lines the command also prints on stderr. A command
 whose wait cannot read a run's status still prints the run as it last read it (its row
 `unavailable`), says on stderr which `run wait` picks it up, and exits 1. A row's `submitted`
 says whether the API took the run: `false` when it refused or was never reached, `null` when a
@@ -176,7 +176,7 @@ for, and any other request after 90 s. Exit codes, the first that applies:
 
 | Exit | When |
 |------|------|
-| `1`  | A run failed or could not be started, or its status could not be read. |
+| `1`  | A run failed or could not be started, or its status could not be read; or there is no connection. |
 | `3`  | A run is still going when the wait runs out of `--timeout`. |
 | `1`  | `--require-complete` was given and a row is not `complete`. |
 | `0`  | Otherwise. |
