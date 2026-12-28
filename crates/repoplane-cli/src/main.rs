@@ -1086,16 +1086,23 @@ mod tests {
         assert!(matches!(cli.command, Command::Run(RunCmd::Wait { .. })));
         let cli = Cli::try_parse_from(["repoplane", "run", "show", id]).unwrap();
         assert!(matches!(cli.command, Command::Run(RunCmd::Show { .. })));
-        for gone in ["--wait", "--timeout", "--require-complete"] {
-            assert!(
-                Cli::try_parse_from(["repoplane", "run", "show", id, gone, "1m"]).is_err(),
-                "run show {gone}: run wait waits"
+        // Each as it was typed, so a flag that came back would parse and fail the test.
+        let gone: [&[&str]; 3] = [&["--wait"], &["--timeout", "1m"], &["--require-complete"]];
+        for args in gone {
+            let argv = ["repoplane", "run", "show", id]
+                .into_iter()
+                .chain(args.iter().copied());
+            let e = Cli::try_parse_from(argv).err();
+            assert_eq!(
+                e.map(|e| e.kind()),
+                Some(clap::error::ErrorKind::UnknownArgument),
+                "run show {args:?}: run wait waits"
             );
         }
         assert!(Cli::try_parse_from(["repoplane", "reconcile", "show", id]).is_err());
     }
 
-    /// A sync not waited for cannot be complete, nor one that reads no HEAD.
+    /// A run not waited for cannot be complete.
     #[test]
     fn require_complete_parses() {
         Cli::try_parse_from([
