@@ -2,7 +2,10 @@
 //! print as `—`, which is never confused with an empty string or a zero.
 
 use chrono::{DateTime, Utc};
+use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{Connection, HeadRefresh, Reconcile, Repository, Sync};
+
+use crate::coverage::RefreshCoverage;
 
 const ABSENT: &str = "—";
 
@@ -394,6 +397,84 @@ pub fn sync(r: &Sync) -> String {
     out
 }
 
+/// A number, or `—` when it is not known.
+fn count(n: Option<i64>) -> String {
+    n.map_or(ABSENT.into(), |n| n.to_string())
+}
+
+/// What `sync` prints: a row per connection, from its coverage, whether one connection or many.
+/// `run show <id>` gives the detail.
+///
+/// ```text
+/// CONNECTION   FORGE    STATUS     TARGETED   OBSERVED   UNREAD   RUN
+/// acme-prod    github   complete   847        847        0        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
+/// acme-stage   gitlab   partial    312        310        2        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+/// ```
+pub fn syncs(rows: &[RefreshCoverage]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|c| {
+            vec![
+                c.connection.clone(),
+                c.forge.to_string(),
+                c.status.as_str().into(),
+                count(c.targeted),
+                count(c.observed),
+                count(c.unread),
+                c.run.clone().unwrap_or_else(|| ABSENT.into()),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "CONNECTION",
+            "FORGE",
+            "STATUS",
+            "TARGETED",
+            "OBSERVED",
+            "UNREAD",
+            "RUN",
+        ],
+        &rows,
+    )
+}
+
+/// What `sync --no-heads` prints: a row per connection, its reconcile's status and counts;
+/// `failed` and no run for a connection whose reconcile could not be started.
+///
+/// ```text
+/// CONNECTION   FORGE     STATUS      DISCOVERED   RECORDED   INACCESSIBLE   RUN
+/// lab          forgejo   succeeded   6            0          0              rec_06G9N0F6G7H8J9K0M1NPQRSTVW
+/// ```
+pub fn reconciles(rows: &[(String, ForgeKind, Option<&Reconcile>)]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|(name, forge, r)| {
+            vec![
+                name.clone(),
+                forge.to_string(),
+                r.map_or("failed", |r| r.status.as_str()).into(),
+                count(r.map(|r| r.discovered)),
+                count(r.map(|r| r.recorded)),
+                count(r.map(|r| r.inaccessible)),
+                r.map_or(ABSENT.into(), |r| r.id.to_string()),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "CONNECTION",
+            "FORGE",
+            "STATUS",
+            "DISCOVERED",
+            "RECORDED",
+            "INACCESSIBLE",
+            "RUN",
+        ],
+        &rows,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,14 +693,32 @@ mod tests {
         }
     }
 
+    fn readme() -> String {
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap()
+    }
+
+    /// `sync` prints a row per connection, from its coverage, as the README shows it.
     #[test]
-    fn sync_matches_the_readme() {
+    fn syncs_match_the_readme() {
+        use crate::coverage::{SyncAsked, syncs as cover};
         let r = a_sync();
-        let readme =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))
-                .unwrap();
-        let out = sync(&r);
-        assert!(readme.contains(&out), "README does not show:\n{out}");
+        let report = cover(vec![(&r, SyncAsked::Run(Box::new(r.clone()), true))]);
+        let out = syncs(&report.summary.connections);
+        assert!(readme().contains(&out), "README does not show:\n{out}");
+        assert!(out.contains("lab          forgejo   complete"), "{out}");
+    }
+
+    /// `sync --no-heads`: a reconcile per connection, and one that could not be started is a
+    /// `failed` row with no run.
+    #[test]
+    fn reconciles_match_the_readme() {
+        let mut r = a_sync().reconcile;
+        r.id = "rec_06G9N0F6G7H8J9K0M1NPQRSTVW".parse().unwrap();
+        r.recorded = 0;
+        let out = reconciles(&[("lab".into(), ForgeKind::Forgejo, Some(&r))]);
+        assert!(readme().contains(&out), "README does not show:\n{out}");
+        let out = reconciles(&[("down".into(), ForgeKind::Github, None)]);
+        assert!(out.contains("down         github   failed   —"), "{out}");
     }
 
     /// A targeted sync says which repositories it read, as the flags that chose them.
@@ -633,12 +732,9 @@ mod tests {
         let h = r.head_refresh.as_mut().unwrap();
         h.id = "hrf_06G9N0E5F6G7H8J9K0M1NPQRST".parse().unwrap();
         (h.targeted, h.observed, h.changed) = (3, 3, 0);
-        let readme =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))
-                .unwrap();
         let out = sync(&r);
         assert!(out.contains("Selector    --topic node\n"), "{out}");
-        assert!(readme.contains(&out), "README does not show:\n{out}");
+        assert!(readme().contains(&out), "README does not show:\n{out}");
     }
 
     /// Unread repositories are counted and named, with the forge's reason, and a refresh with

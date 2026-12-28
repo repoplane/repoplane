@@ -13,19 +13,16 @@ $ repoplane connection add forgejo --name lab --org acme-services \
     --base-url http://localhost:3000
 
 $ repoplane sync lab
-Sync        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
-Status      succeeded
-Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4 succeeded
-Refresh     hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS succeeded
-
-Discovered     6
-Recorded       6
-Inaccessible   0
-Targeted       6
-Observed       6
-Changed        6
+repoplane: started syn_06G9N0B1C2D3E4F5G6H7J8K9MN (lab)
+CONNECTION   FORGE     STATUS     TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6          6          0        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
 
 $ repoplane sync lab --topic node
+repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR (lab)
+CONNECTION   FORGE     STATUS     TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+
+$ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 Sync        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 Status      succeeded
 Selector    --topic node
@@ -40,12 +37,9 @@ Observed       3
 Changed        0
 
 $ repoplane sync lab --no-heads
-Reconcile   rec_06G9N0F6G7H8J9K0M1NPQRSTUV
-Status      succeeded
-
-Discovered     6
-Recorded       0
-Inaccessible   0
+repoplane: started rec_06G9N0F6G7H8J9K0M1NPQRSTVW (lab)
+CONNECTION   FORGE     STATUS      DISCOVERED   RECORDED   INACCESSIBLE   RUN
+lab          forgejo   succeeded   6            0          0              rec_06G9N0F6G7H8J9K0M1NPQRSTVW
 
 $ repoplane repo list --topic node --archived false
 REPOSITORY                    BRANCH   ARCHIVED   HEAD       TOPICS
@@ -80,7 +74,9 @@ Every command takes `--context`, `--api-url` and `-o table|json`. A selector is 
 
 **`sync`** brings the inventory and the HEADs up to date, and waits for it (`--async` prints
 each run's id and returns). Without a connection it syncs every one, one run per connection,
-under one `--timeout`.
+under one `--timeout`. It prints a row per connection, its coverage and its run, whether one
+connection or many; `run show <id>` gives a run in full, and each `started` line on stderr names
+the connection.
 
 - **`sync lab`** reconciles, then reads the HEAD of every repository the reconcile left active,
   as one run (`syn_…`). The reconcile records *what exists*: *Discovered* is what the forge
@@ -138,14 +134,14 @@ reason, and leave the answer `partial`
 on stderr before it waits (stdout keeps the result, so `-o json` stays one document), so a wait
 cut short by `--timeout` (exit 3; the run goes on) or by a lost terminal is picked up again with
 `repoplane run wait <id>`. `run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`)
-or sync (`syn_…`) as it is now, as the command that started it shows it: a head refresh or a sync
-with its coverage. `run wait` exits 0 when the run succeeded and 1 when it failed; with
+or sync (`syn_…`) as it is now, in full: its children, its counts, what it could not read; a
+head refresh or a sync with its coverage under `-o json`. `run wait` exits 0 when the run succeeded and 1 when it failed; with
 `--require-complete`, as the command that started it would have. A command given
 `--require-complete` names the `run wait … --require-complete` that picks it up.
 
 ```console
 $ repoplane sync lab --topic node --async    # returns once the sync is started
-repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR (lab)
 $ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # where it is, now
 $ repoplane run wait syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # waits for the reconcile and the refresh
 ```

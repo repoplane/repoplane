@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{AuthMode, Connection, CreateConnection, RunStatus, Selector};
+use repoplane_proto::api::{
+    AuthMode, Connection, CreateConnection, Reconcile, RunStatus, Selector,
+};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
@@ -234,8 +236,7 @@ enum RunCmd {
     /// Wait for a run to finish, then show it. Exits 0 if it succeeded, 1 if it failed, and 3 if
     /// it is still going when --timeout runs out; the run goes on either way. Waiting never
     /// starts a run, so a command that timed out is picked up again here, by the id it printed.
-    /// A head refresh or a sync is shown as the command that started it shows it, with its
-    /// coverage.
+    /// A head refresh or a sync is shown in full, with its coverage under -o json.
     Wait {
         id: String,
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
@@ -371,7 +372,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let mut asked = join_all(connections.into_iter().map(|c| async move {
                 let a = match api.sync(&c.id.to_string(), select).await {
                     Ok(r) => {
-                        started(&r.id.to_string());
+                        started(&r.id.to_string(), &c.name);
                         SyncAsked::Run(Box::new(r), wait)
                     }
                     Err(e) => match not_started(&e) {
@@ -417,13 +418,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             let report = coverage::syncs(asked);
             warn(&report.warnings);
-            let table = report
-                .items
-                .iter()
-                .map(render::sync)
-                .collect::<Vec<_>>()
-                .join("\n");
-            print(out, table, &report)?;
+            print(out, render::syncs(&report.summary.connections), &report)?;
             return Ok(exit(report.exit(wait, require_complete)));
         }
         Command::Run(RunCmd::Show { id }) => {
@@ -484,7 +479,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 /// stderr.
 #[derive(serde::Serialize)]
 struct Reconciles {
-    items: Vec<repoplane_proto::api::Reconcile>,
+    items: Vec<Reconcile>,
     warnings: Vec<String>,
 }
 
@@ -501,22 +496,24 @@ async fn reconcile_all(
 ) -> anyhow::Result<ExitCode> {
     let mut warnings = Vec::new();
     let mut failed = false;
-    let mut runs = Vec::new();
+    // Per connection, in order: its reconcile, or none when it could not be started.
+    let mut runs: Vec<Option<Reconcile>> = Vec::new();
     if connections.is_empty() {
         warnings.push("no connection: nothing was reconciled".to_string());
     }
     let asked = join_all(connections.iter().map(|c| async move {
         let r = api.reconcile(&c.id.to_string()).await;
         if let Ok(r) = &r {
-            started(&r.id.to_string());
+            started(&r.id.to_string(), &c.name);
         }
         (c, r)
     }))
     .await;
     for (c, r) in asked {
         match r {
-            Ok(r) => runs.push(r),
+            Ok(r) => runs.push(Some(r)),
             Err(e) => {
+                runs.push(None);
                 failed = true;
                 warnings.push(match not_started(&e) {
                     Ok(why) => format!("no reconcile for {}: {why}", c.name),
@@ -525,11 +522,12 @@ async fn reconcile_all(
             }
         }
     }
-    let mut items = Vec::new();
     if wait {
+        let at: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].is_some()).collect();
+        let started = at.iter().filter_map(|&i| runs[i].clone()).collect();
         let ask = |id: String, w| async move { api.reconcile_status(&id, w).await };
         let done = wait_all(
-            runs,
+            started,
             deadline,
             resume,
             ask,
@@ -537,9 +535,9 @@ async fn reconcile_all(
             |r| r.status,
         )
         .await;
-        for d in done {
-            match d {
-                Ok(now) => items.push(now),
+        for (i, d) in at.into_iter().zip(done) {
+            runs[i] = Some(match d {
+                Ok(now) => now,
                 Err(l) => {
                     failed = true;
                     let id = l.last.id.to_string();
@@ -548,13 +546,12 @@ async fn reconcile_all(
                         l.error,
                         resume.command(&id)
                     ));
-                    items.push(l.last);
+                    l.last
                 }
-            }
+            });
         }
-    } else {
-        items = runs;
     }
+    let items: Vec<Reconcile> = runs.iter().flatten().cloned().collect();
     for r in &items {
         if r.status == RunStatus::Failed {
             failed = true;
@@ -563,14 +560,14 @@ async fn reconcile_all(
         }
     }
     warn(&warnings);
-    let table = items
+    let rows: Vec<_> = connections
         .iter()
-        .map(render::reconcile)
-        .collect::<Vec<_>>()
-        .join("\n");
+        .zip(&runs)
+        .map(|(c, r)| (c.name.clone(), c.forge, r.as_ref()))
+        .collect();
     print(
         out,
-        table,
+        render::reconciles(&rows),
         &Reconciles {
             items: items.clone(),
             warnings,
@@ -594,15 +591,15 @@ fn exit_for(status: RunStatus, waited: bool) -> ExitCode {
     }
 }
 
-/// Says on stderr, before any wait, which run a command started: the id to pick it up again
-/// with `run wait` if the command is cut short.
-fn started(id: &str) {
-    eprintln!("repoplane: started {id}");
+/// Says on stderr, before any wait, which run a command started and for which connection: the
+/// id to pick it up again with `run wait` if the command is cut short.
+fn started(id: &str, connection: &str) {
+    eprintln!("repoplane: started {id} ({connection})");
 }
 
 /// Shows the run `id` names, whatever its kind; with `wait`, once it ends or the wait is up.
-/// A head refresh or a sync is shown as the command that started it shows it: with its
-/// coverage, and under --require-complete, its exit.
+/// A run is shown in full; a head refresh or a sync with its coverage, and under
+/// --require-complete, the exit the command that started it would have had.
 async fn show_run(
     api: &Client,
     out: Output,

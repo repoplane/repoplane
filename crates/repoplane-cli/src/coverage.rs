@@ -54,6 +54,19 @@ pub enum Status {
     Unknown,
 }
 
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Complete => "complete",
+            Status::Partial => "partial",
+            Status::Failed => "failed",
+            Status::Pending => "pending",
+            Status::Unavailable => "unavailable",
+            Status::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ListCoverage {
     pub connection: String,
