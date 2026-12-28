@@ -14,13 +14,13 @@ $ repoplane connection add forgejo --name lab --org acme-services \
 
 $ repoplane sync lab
 repoplane: started syn_06G9N0B1C2D3E4F5G6H7J8K9MN (lab)
-CONNECTION   FORGE     STATUS     TARGETED   OBSERVED   UNREAD   RUN
-lab          forgejo   complete   6          6          0        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            6         6          6          0        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
 
 $ repoplane sync lab --topic node
 repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR (lab)
-CONNECTION   FORGE     STATUS     TARGETED   OBSERVED   UNREAD   RUN
-lab          forgejo   complete   3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            0         3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 
 $ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 Sync        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
@@ -38,8 +38,8 @@ Changed        0
 
 $ repoplane sync lab --no-heads
 repoplane: started rec_06G9N0F6G7H8J9K0M1NPQRSTVW (lab)
-CONNECTION   FORGE     STATUS      DISCOVERED   RECORDED   INACCESSIBLE   RUN
-lab          forgejo   succeeded   6            0          0              rec_06G9N0F6G7H8J9K0M1NPQRSTVW
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            —         —          —          —        rec_06G9N0F6G7H8J9K0M1NPQRSTVW
 
 $ repoplane repo list --topic node --archived false
 REPOSITORY                    BRANCH   ARCHIVED   HEAD       TOPICS
@@ -90,8 +90,8 @@ the connection.
   with the sync, which requests the refresh itself once the reconcile has succeeded: a sync cut
   short by `--timeout`, or by a lost terminal, still reads its HEADs, and `run wait syn_…` waits
   for both. A sync is refused while a reconcile of the connection is running.
-- **`sync lab --no-heads`** only reconciles (`rec_…`). With `-o json` it prints
-  `{"items": [reconciles], "warnings": [...]}`.
+- **`sync lab --no-heads`** only reconciles (`rec_…`): the same table and JSON, with no HEAD
+  counts (`—`, `null`).
 
 **Reading HEADs is the cost.** A reconcile lists the organisation in pages (one request per 50 to
 100 repositories, one per project on Azure DevOps); a head refresh makes one `git ls-remote` per
@@ -134,9 +134,9 @@ reason, and leave the answer `partial`
 on stderr before it waits (stdout keeps the result, so `-o json` stays one document), so a wait
 cut short by `--timeout` (exit 3; the run goes on) or by a lost terminal is picked up again with
 `repoplane run wait <id>`. `run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`)
-or sync (`syn_…`) as it is now, in full: its children, its counts, what it could not read; a
-head refresh or a sync with its coverage under `-o json`. `run wait` exits 0 when the run succeeded and 1 when it failed; with
-`--require-complete`, as the command that started it would have. A command given
+or sync (`syn_…`) as it is now, in full: its children, its counts, what it could not read; with
+`-o json`, the report its command prints. `run wait` exits 0 when the run succeeded and 1 when
+it failed; with `--require-complete`, as the command that started it would have. A command given
 `--require-complete` names the `run wait … --require-complete` that picks it up.
 
 ```console
@@ -147,19 +147,21 @@ $ repoplane run wait syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # waits for the reconcile
 ```
 
 **Coverage** is reported, never assumed: a run that succeeded is not complete coverage by
-itself. With `-o json`, `repo list` and `sync` print
-`{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`, a row
-per connection with its counts and one status. A row's `run` is the id to wait on (the sync),
-and `head_refresh` the refresh whose counts it gives. A sync's row is its refresh's once the
-sync has ended, and `pending` until then; a sync the API refused is a `failed` row and no item:
+itself. With `-o json`, `repo list`, `sync` (with or without HEADs), `run show` and `run wait`
+print `{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`,
+a row per connection with its counts and one status; the rows of runs have the same fields
+whatever the run, `null` where it read nothing (a reconcile reads no HEAD). A row's `run` is the
+id to wait on, and `head_refresh` the refresh whose HEAD counts it gives. A sync's row is its
+refresh's once the sync has ended, and `pending` until then; a run the API refused is a `failed`
+row and no item:
 
 | Status        | Meaning |
 |---------------|---------|
-| `complete`    | Everything the selector chose, nothing it could not decide; for a sync, every target's HEAD observed. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
+| `complete`    | Everything the selector chose, nothing it could not decide; for a sync, every target's HEAD observed; for a reconcile, it succeeded. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
 | `partial`     | Repositories the selector could not decide (`unselected`), or targets whose HEAD the refresh did not observe: `unread` (the forge refused the token) or `unobserved` (read but not recorded: the default branch changed, the repository went inaccessible, or a later read was recorded first). |
-| `failed`      | The sync could not be started, or failed (its reconcile or its refresh). |
-| `pending`     | The sync has not finished. |
-| `unavailable` | The sync started, but its status could not be read; the warning gives the `run wait` that picks it up. Or the request to start it got no answer, or a success this CLI cannot read: `submitted` is `null` (it may have started) or `true`, never `false`. |
+| `failed`      | The run could not be started, or failed (for a sync, its reconcile or its refresh). |
+| `pending`     | The run has not finished. |
+| `unavailable` | The run started, but its status could not be read; the warning gives the `run wait` that picks it up. Or the request to start it got no answer, or a success this CLI cannot read: `submitted` is `null` (it may have started) or `true`, never `false`. |
 | `unknown`     | The connection was never reconciled: its inventory is not known. A refresh says so for good when it was asked before the first reconcile. |
 
 A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one

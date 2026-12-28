@@ -9,11 +9,11 @@ use anyhow::Context;
 
 use forgelab::forge::Settings;
 use repoplane_e2e::{
-    ForgeProxy, ForgeSide, Reconciles, Report, Stack, compare, expected, note, sandbox,
-    unreadable_count, workspace_root,
+    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, unreadable_count,
+    workspace_root,
 };
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{HeadRefresh, RepositoryStatus, Sync};
+use repoplane_proto::api::{HeadRefresh, Reconcile, RepositoryStatus, Sync};
 
 type Scenario<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>>;
 
@@ -916,7 +916,7 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
 /// reconciles, then reads only the HEADs the selector chooses; a selector that cannot choose is
 /// refused before anything starts.
 async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
-    use repoplane_proto::api::{Reconcile, Repository, Sync};
+    use repoplane_proto::api::{Repository, Sync};
     let reads = |repos: Vec<Repository>| {
         repos
             .into_iter()
@@ -927,7 +927,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
 
     let (code, r, stderr) = s
         .stack
-        .cli_exit::<Reconciles>(&["sync", &s.connection, "--no-heads", "--timeout", "20m"])
+        .cli_exit::<Report<Reconcile>>(&["sync", &s.connection, "--no-heads", "--timeout", "20m"])
         .await?;
     let r: Reconcile = r
         .items
@@ -1048,7 +1048,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
     // and never end.
     let (code, next, _) = s
         .stack
-        .cli_exit::<Reconciles>(&["sync", &s.connection, "--no-heads", "--timeout", "5m"])
+        .cli_exit::<Report<Reconcile>>(&["sync", &s.connection, "--no-heads", "--timeout", "5m"])
         .await?;
     let next = next
         .items
@@ -1073,7 +1073,7 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
         eprintln!("skipped: only on the local sandbox");
         return Ok(());
     }
-    use repoplane_proto::api::{HeadRefresh, Reconcile, Sync};
+    use repoplane_proto::api::{HeadRefresh, Sync};
     let proxy = ForgeProxy::start(&s.side).await?;
     let conn = "e2e-local-recovered";
     s.stack
@@ -1171,10 +1171,11 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
         done.selector,
         h.targeted
     );
-    let rec: Reconcile = s
+    let rec = s
         .stack
-        .cli_json(&["run", "show", &done.reconcile.id.to_string()])
-        .await?;
+        .cli_json::<Report<Reconcile>>(&["run", "show", &done.reconcile.id.to_string()])
+        .await?
+        .one()?;
     let hrf = s
         .stack
         .cli_json::<Report<HeadRefresh>>(&["run", "show", &h.id.to_string()])
@@ -1202,17 +1203,18 @@ async fn terminated(s: &Suite) -> anyhow::Result<()> {
     let outcome = async {
         let started = s
             .stack
-            .cli_json::<Reconciles>(&["sync", &s.connection, "--no-heads", "--async"])
+            .cli_json::<Report<Reconcile>>(&["sync", &s.connection, "--no-heads", "--async"])
             .await?
             .one()?;
         let id = started.id.to_string();
         s.stack
             .terminate(&id, "e2e: terminated from outside")
             .await?;
-        let done: repoplane_proto::api::Reconcile = s
+        let done = s
             .stack
-            .cli_json_failing(&["run", "wait", &id, "--timeout", "1m"])
-            .await?;
+            .cli_json_failing::<Report<Reconcile>>(&["run", "wait", &id, "--timeout", "1m"])
+            .await?
+            .one()?;
         anyhow::ensure!(
             done.status.as_str() == "failed"
                 && done
@@ -1256,7 +1258,7 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(true);
     let started = s
         .stack
-        .cli_json::<Reconciles>(&["sync", conn, "--no-heads", "--async"])
+        .cli_json::<Report<Reconcile>>(&["sync", conn, "--no-heads", "--async"])
         .await?
         .one()?;
     let id = started.id.to_string();
@@ -1268,8 +1270,11 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
     let killed = std::time::Instant::now();
     let dead = async {
         anyhow::ensure!(proxy.held() > 0, "no forge call was in flight to kill");
-        let waiting: repoplane_proto::api::Reconcile =
-            s.stack.cli_json(&["run", "show", &id]).await?;
+        let waiting = s
+            .stack
+            .cli_json::<Report<Reconcile>>(&["run", "show", &id])
+            .await?
+            .one()?;
         anyhow::ensure!(
             !waiting.status.is_terminal(),
             "with its worker dead the run ended anyway: {:?}",
@@ -1282,10 +1287,11 @@ async fn worker_killed(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(false);
     s.stack.start_worker().await?;
     dead?;
-    let done: repoplane_proto::api::Reconcile = s
+    let done = s
         .stack
-        .cli_json(&["run", "wait", &id, "--timeout", "5m"])
-        .await?;
+        .cli_json::<Report<Reconcile>>(&["run", "wait", &id, "--timeout", "5m"])
+        .await?
+        .one()?;
     let took = killed.elapsed();
     anyhow::ensure!(
         done.status.as_str() == "succeeded" && done.discovered == 123,
@@ -1328,12 +1334,16 @@ async fn rate_limited(s: &Suite) -> anyhow::Result<()> {
     proxy.rate_limit_next(1);
     let started = s
         .stack
-        .cli_json::<Reconciles>(&["sync", conn, "--no-heads", "--async"])
+        .cli_json::<Report<Reconcile>>(&["sync", conn, "--no-heads", "--async"])
         .await?
         .one()?;
     let id = started.id.to_string();
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-    let waiting: repoplane_proto::api::Reconcile = s.stack.cli_json(&["run", "show", &id]).await?;
+    let waiting = s
+        .stack
+        .cli_json::<Report<Reconcile>>(&["run", "show", &id])
+        .await?
+        .one()?;
     let outcome = (|| {
         anyhow::ensure!(
             !waiting.status.is_terminal(),

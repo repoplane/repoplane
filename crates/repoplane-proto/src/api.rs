@@ -104,6 +104,9 @@ impl RunStatus {
 pub struct Reconcile {
     pub id: ReconcileId,
     pub connection_id: ConnectionId,
+    /// The connection's name and forge, so the run can be shown without asking for it.
+    pub connection_name: String,
+    pub forge: ForgeKind,
     pub status: RunStatus,
     /// Repositories the forge listed.
     pub discovered: i64,

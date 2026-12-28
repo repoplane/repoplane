@@ -218,9 +218,11 @@ impl Store {
 
     pub async fn reconcile(&self, id: ReconcileId) -> Result<Reconcile> {
         let row: Option<ReconcileRow> = sqlx::query_as(
-            "select id, connection_id, status, discovered, recorded, inaccessible, error,
-                    requested_at, started_at, finished_at
-             from reconciles where organization_id = $1 and id = $2",
+            "select r.id, r.connection_id, c.name as connection_name, c.forge, r.status,
+                    r.discovered, r.recorded, r.inaccessible, r.error, r.requested_at,
+                    r.started_at, r.finished_at
+             from reconciles r join connections c on c.id = r.connection_id
+             where r.organization_id = $1 and r.id = $2",
         )
         .bind(self.org.uuid())
         .bind(id.uuid())
@@ -420,6 +422,8 @@ impl ConnectionRow {
 struct ReconcileRow {
     id: Uuid,
     connection_id: Uuid,
+    connection_name: String,
+    forge: String,
     status: String,
     discovered: i64,
     recorded: i64,
@@ -435,6 +439,8 @@ impl ReconcileRow {
         Ok(Reconcile {
             id: ReconcileId::from_uuid(self.id),
             connection_id: ConnectionId::from_uuid(self.connection_id),
+            connection_name: self.connection_name,
+            forge: self.forge.parse().map_err(StoreError::Invalid)?,
             status: parse_status(&self.status)?,
             discovered: self.discovered,
             recorded: self.recorded,

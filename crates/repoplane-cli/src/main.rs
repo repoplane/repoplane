@@ -13,13 +13,11 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{
-    AuthMode, Connection, CreateConnection, Reconcile, RunStatus, Selector,
-};
+use repoplane_proto::api::{AuthMode, Connection, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
 use crate::client::{Client, RepoQuery};
-use crate::coverage::{Asked, SyncAsked, Uncertain, Who};
+use crate::coverage::{Asked, Covered, Uncertain, Who};
 
 #[derive(Parser)]
 #[command(
@@ -97,10 +95,11 @@ enum Command {
         /// How long to wait for every run, together, counted from when the command starts.
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
-        /// Exit 1 unless every connection's sync read every HEAD it chose: none failed,
-        /// unfinished, unread or left undecided by the selector. The JSON `summary`
-        /// says which, per connection. A sync not waited for cannot be complete.
-        #[arg(long, conflicts_with_all = ["detach", "no_heads"])]
+        /// Exit 1 unless every connection is complete: its run succeeded and, unless
+        /// --no-heads, read every HEAD it chose, none unread or left undecided by the
+        /// selector. The JSON `summary` says which, per connection. A run not waited for
+        /// cannot be complete.
+        #[arg(long, conflicts_with = "detach")]
         require_complete: bool,
     },
 }
@@ -241,8 +240,7 @@ enum RunCmd {
         id: String,
         #[arg(long, default_value = "30m", value_parser = parse_duration)]
         timeout: Duration,
-        /// Exit 1 unless the head refresh or sync read every HEAD it chose, as the command that
-        /// started it would have.
+        /// Exit 1 unless the run is complete, as the command that started it would have.
         #[arg(long)]
         require_complete: bool,
     },
@@ -358,68 +356,34 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Some(c) => vec![api.connection(&c).await?],
                 None => api.connections().await?.items,
             };
+            let api = &api;
             if no_heads {
-                return reconcile_all(&api, out, &resume, connections, wait, deadline).await;
+                let asked = run_all(
+                    connections,
+                    wait,
+                    deadline,
+                    &resume,
+                    |c| async move { api.reconcile(&c.id.to_string()).await },
+                    |id, w| async move { api.reconcile_status(&id, w).await },
+                )
+                .await;
+                return report_runs(out, asked, wait, require_complete);
             }
             let select = Selector::from(select);
             if let Some(msg) = unanswerable(&select, &connections) {
                 return Ok(usage(&msg));
             }
-            // Every connection is asked at once, whatever another answered: one the API refuses
-            // is reported, not the end of the command.
-            let api = &api;
             let select = &select;
-            let mut asked = join_all(connections.into_iter().map(|c| async move {
-                let a = match api.sync(&c.id.to_string(), select).await {
-                    Ok(r) => {
-                        started(&r.id.to_string(), &c.name);
-                        SyncAsked::Run(Box::new(r), wait)
-                    }
-                    Err(e) => match not_started(&e) {
-                        Ok(why) => SyncAsked::Refused(why),
-                        Err(u) => SyncAsked::Uncertain(u),
-                    },
-                };
-                (Who::from(&c), a)
-            }))
+            let asked = run_all(
+                connections,
+                wait,
+                deadline,
+                &resume,
+                |c| async move { api.sync(&c.id.to_string(), select).await },
+                |id, w| async move { api.sync_status(&id, w).await },
+            )
             .await;
-            if wait {
-                let at: Vec<usize> = (0..asked.len())
-                    .filter(|&i| matches!(asked[i].1, SyncAsked::Run(..)))
-                    .collect();
-                let runs = at
-                    .iter()
-                    .map(|&i| match &asked[i].1 {
-                        SyncAsked::Run(r, _) => (**r).clone(),
-                        _ => unreachable!("chosen for being a run"),
-                    })
-                    .collect();
-                let ask = |id: String, w| async move { api.sync_status(&id, w).await };
-                let done = wait_all(
-                    runs,
-                    deadline,
-                    &resume,
-                    ask,
-                    |r| r.id.to_string(),
-                    |r| r.status,
-                )
-                .await;
-                // A status that cannot be read is that connection's, not the command's.
-                for (i, d) in at.into_iter().zip(done) {
-                    asked[i].1 = match d {
-                        Ok(now) => SyncAsked::Run(Box::new(now), true),
-                        Err(l) => {
-                            let id = l.last.id.to_string();
-                            let why = format!("{:#}", l.error);
-                            SyncAsked::Unavailable(Box::new(l.last), why, resume.command(&id))
-                        }
-                    };
-                }
-            }
-            let report = coverage::syncs(asked);
-            warn(&report.warnings);
-            print(out, render::syncs(&report.summary.connections), &report)?;
-            return Ok(exit(report.exit(wait, require_complete)));
+            return report_runs(out, asked, wait, require_complete);
         }
         Command::Run(RunCmd::Show { id }) => {
             return show_run(&api, out, &resume, &id, None, false).await;
@@ -475,120 +439,78 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// What `sync --no-heads` prints with `-o json`: the reconciles, and the same lines as on
-/// stderr.
-#[derive(serde::Serialize)]
-struct Reconciles {
-    items: Vec<Reconcile>,
-    warnings: Vec<String>,
-}
-
-/// `sync --no-heads`: a reconcile per connection, each asked whatever another answered, then
-/// waited for under one deadline. Exits 1 when one failed, could not be started or could not
-/// be read, else 3 when one is still going after waiting, else 0.
-async fn reconcile_all(
-    api: &Client,
-    out: Output,
-    resume: &Resume,
-    connections: Vec<repoplane_proto::api::Connection>,
+/// Asks every connection for a run at once, whatever another answered (one the API refuses is
+/// reported, not the end of the command), then, with `wait`, waits for every run started under
+/// one deadline. A status that cannot be read is that connection's, not the command's.
+async fn run_all<R, S, SFut, A, AFut>(
+    connections: Vec<Connection>,
     wait: bool,
     deadline: Deadline,
-) -> anyhow::Result<ExitCode> {
-    let mut warnings = Vec::new();
-    let mut failed = false;
-    // Per connection, in order: its reconcile, or none when it could not be started.
-    let mut runs: Vec<Option<Reconcile>> = Vec::new();
-    if connections.is_empty() {
-        warnings.push("no connection: nothing was reconciled".to_string());
-    }
-    let asked = join_all(connections.iter().map(|c| async move {
-        let r = api.reconcile(&c.id.to_string()).await;
-        if let Ok(r) = &r {
-            started(&r.id.to_string(), &c.name);
-        }
-        (c, r)
+    resume: &Resume,
+    submit: S,
+    ask: A,
+) -> Vec<(Who, Asked<R>)>
+where
+    R: Covered + Clone,
+    S: Fn(Connection) -> SFut,
+    SFut: std::future::Future<Output = anyhow::Result<R>>,
+    A: Fn(String, Option<Duration>) -> AFut + Copy,
+    AFut: std::future::Future<Output = anyhow::Result<R>>,
+{
+    let submit = &submit;
+    let mut asked = join_all(connections.into_iter().map(|c| async move {
+        let who = Who::from(&c);
+        let a = match submit(c).await {
+            Ok(r) => {
+                started(&r.id(), &who.name);
+                Asked::Run(Box::new(r), wait)
+            }
+            Err(e) => match not_started(&e) {
+                Ok(why) => Asked::Refused(why),
+                Err(u) => Asked::Uncertain(u),
+            },
+        };
+        (who, a)
     }))
     .await;
-    for (c, r) in asked {
-        match r {
-            Ok(r) => runs.push(Some(r)),
-            Err(e) => {
-                runs.push(None);
-                failed = true;
-                warnings.push(match not_started(&e) {
-                    Ok(why) => format!("no reconcile for {}: {why}", c.name),
-                    Err(u) => coverage::uncertain(&Who::from(c), "reconcile", &u),
-                });
-            }
-        }
+    if !wait {
+        return asked;
     }
-    if wait {
-        let at: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].is_some()).collect();
-        let started = at.iter().filter_map(|&i| runs[i].clone()).collect();
-        let ask = |id: String, w| async move { api.reconcile_status(&id, w).await };
-        let done = wait_all(
-            started,
-            deadline,
-            resume,
-            ask,
-            |r| r.id.to_string(),
-            |r| r.status,
-        )
-        .await;
-        for (i, d) in at.into_iter().zip(done) {
-            runs[i] = Some(match d {
-                Ok(now) => now,
-                Err(l) => {
-                    failed = true;
-                    let id = l.last.id.to_string();
-                    warnings.push(format!(
-                        "could not read the status of {id}: {:#}; `{}` picks it up",
-                        l.error,
-                        resume.command(&id)
-                    ));
-                    l.last
-                }
-            });
-        }
-    }
-    let items: Vec<Reconcile> = runs.iter().flatten().cloned().collect();
-    for r in &items {
-        if r.status == RunStatus::Failed {
-            failed = true;
-            let e = r.error.as_deref().unwrap_or("failed");
-            warnings.push(format!("{} failed: {e}", r.id));
-        }
-    }
-    warn(&warnings);
-    let rows: Vec<_> = connections
-        .iter()
-        .zip(&runs)
-        .map(|(c, r)| (c.name.clone(), c.forge, r.as_ref()))
+    let at: Vec<usize> = (0..asked.len())
+        .filter(|&i| matches!(asked[i].1, Asked::Run(..)))
         .collect();
-    print(
-        out,
-        render::reconciles(&rows),
-        &Reconciles {
-            items: items.clone(),
-            warnings,
-        },
-    )?;
-    let unfinished = wait && items.iter().any(|r| !r.status.is_terminal());
-    Ok(if failed {
-        ExitCode::FAILURE
-    } else if unfinished {
-        ExitCode::from(3)
-    } else {
-        ExitCode::SUCCESS
-    })
+    let runs = at
+        .iter()
+        .map(|&i| match &asked[i].1 {
+            Asked::Run(r, _) => (**r).clone(),
+            _ => unreachable!("chosen for being a run"),
+        })
+        .collect();
+    let done = wait_all(runs, deadline, resume, ask, R::id, R::status).await;
+    for (i, d) in at.into_iter().zip(done) {
+        asked[i].1 = match d {
+            Ok(now) => Asked::Run(Box::new(now), true),
+            Err(l) => {
+                let id = l.last.id();
+                let why = format!("{:#}", l.error);
+                Asked::Unavailable(Box::new(l.last), why, resume.command(&id))
+            }
+        };
+    }
+    asked
 }
 
-fn exit_for(status: RunStatus, waited: bool) -> ExitCode {
-    match status {
-        RunStatus::Failed => ExitCode::FAILURE,
-        s if waited && !s.is_terminal() => ExitCode::from(3),
-        _ => ExitCode::SUCCESS,
-    }
+/// Prints what runs covered, a row per connection, and exits as the report decides.
+fn report_runs<R: Covered + serde::Serialize>(
+    out: Output,
+    asked: Vec<(Who, Asked<R>)>,
+    waited: bool,
+    require_complete: bool,
+) -> anyhow::Result<ExitCode> {
+    let report = coverage::report(asked);
+    warn(&report.warnings);
+    print(out, render::runs(&report.summary.connections), &report)?;
+    Ok(exit(report.exit(waited, require_complete)))
 }
 
 /// Says on stderr, before any wait, which run a command started and for which connection: the
@@ -597,9 +519,8 @@ fn started(id: &str, connection: &str) {
     eprintln!("repoplane: started {id} ({connection})");
 }
 
-/// Shows the run `id` names, whatever its kind; with `wait`, once it ends or the wait is up.
-/// A run is shown in full; a head refresh or a sync with its coverage, and under
-/// --require-complete, the exit the command that started it would have had.
+/// Shows the run `id` names, whatever its kind, in full, and with -o json its report; with
+/// `wait`, once it ends or the wait is up. Exits as the command that started it would have.
 async fn show_run(
     api: &Client,
     out: Output,
@@ -608,62 +529,68 @@ async fn show_run(
     wait: Option<Deadline>,
     require_complete: bool,
 ) -> anyhow::Result<ExitCode> {
-    let waited = wait.is_some();
-    let kind = RunKind::of(id)?;
-    if require_complete && kind == RunKind::Reconcile {
-        anyhow::bail!(
-            "--require-complete is for a head refresh (hrf_…) or a sync (syn_…): a reconcile \
-             reads no HEAD"
-        );
-    }
-    match kind {
+    match RunKind::of(id)? {
         RunKind::Reconcile => {
             let ask = |w| api.reconcile_status(id, w);
-            let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
-            print(out, render::reconcile(&r), &r)?;
-            if let Some(e) = lost {
-                lost_status(id, &e, resume);
-                return Ok(ExitCode::FAILURE);
-            }
-            Ok(exit_for(r.status, waited))
+            show(
+                out,
+                resume,
+                id,
+                wait,
+                require_complete,
+                ask,
+                render::reconcile,
+            )
+            .await
         }
         RunKind::HeadRefresh => {
             let ask = |w| api.head_refresh_status(id, w);
-            let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
-            // The run names its connection: nothing else is asked, so nothing else can fail.
-            let c = Who::from(&r);
-            let name = r.connection_name.clone();
-            let a = match lost {
-                None => Asked::Run(Box::new(r), waited),
-                Some(e) => Asked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id)),
-            };
-            let report = coverage::refresh(vec![(c, a)]);
-            warn(&report.warnings);
-            let table = report
-                .items
-                .first()
-                .map(|r| render::head_refresh(&name, r))
-                .unwrap_or_default();
-            print(out, table, &report)?;
-            Ok(exit(report.exit(waited, require_complete)))
+            show(
+                out,
+                resume,
+                id,
+                wait,
+                require_complete,
+                ask,
+                render::head_refresh,
+            )
+            .await
         }
         RunKind::Sync => {
             let ask = |w| api.sync_status(id, w);
-            let (r, lost) = fetch(id, wait, resume, ask, |r| r.status).await?;
-            let c = Who::from(&r);
-            let a = match lost {
-                None => SyncAsked::Run(Box::new(r), waited),
-                Some(e) => {
-                    SyncAsked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id))
-                }
-            };
-            let report = coverage::sync(c, a);
-            warn(&report.warnings);
-            let table = report.items.first().map(render::sync).unwrap_or_default();
-            print(out, table, &report)?;
-            Ok(exit(report.exit(waited, require_complete)))
+            show(out, resume, id, wait, require_complete, ask, render::sync).await
         }
     }
+}
+
+/// `show_run` of one kind of run: the run names its connection, so nothing else is asked.
+async fn show<R, F, Fut>(
+    out: Output,
+    resume: &Resume,
+    id: &str,
+    wait: Option<Deadline>,
+    require_complete: bool,
+    ask: F,
+    render: fn(&R) -> String,
+) -> anyhow::Result<ExitCode>
+where
+    R: Covered + serde::Serialize,
+    for<'a> &'a R: Into<Who>,
+    F: Fn(Option<Duration>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<R>>,
+{
+    let waited = wait.is_some();
+    let (r, lost) = fetch(id, wait, resume, ask, R::status).await?;
+    let c: Who = (&r).into();
+    let a = match lost {
+        None => Asked::Run(Box::new(r), waited),
+        Some(e) => Asked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id)),
+    };
+    let report = coverage::report(vec![(c, a)]);
+    warn(&report.warnings);
+    let full = report.items.first().map(render).unwrap_or_default();
+    print(out, full, &report)?;
+    Ok(exit(report.exit(waited, require_complete)))
 }
 
 /// The run's state now, or, given a deadline, once it ends or the deadline passes. A first
@@ -875,14 +802,6 @@ fn not_started(e: &anyhow::Error) -> Result<String, Uncertain> {
             accepted: true,
         }),
     }
-}
-
-/// Says on stderr that a run's status could not be read while waiting, and how to pick it up.
-fn lost_status(id: &str, e: &anyhow::Error, resume: &Resume) {
-    eprintln!(
-        "repoplane: could not read the status of {id}: {e:#}; `{}` picks it up",
-        resume.command(id)
-    );
 }
 
 /// Each warning on stderr, as the command goes; the JSON carries them too.
@@ -1188,9 +1107,8 @@ mod tests {
             "--require-complete",
         ])
         .unwrap();
-        let bad: [&[&str]; 3] = [
+        let bad: [&[&str]; 2] = [
             &["sync", "--async", "--require-complete"],
-            &["sync", "lab", "--no-heads", "--require-complete"],
             &["repo", "refresh-heads", "--require-complete"],
         ];
         for args in bad {
@@ -1199,6 +1117,14 @@ mod tests {
         }
         Cli::try_parse_from(["repoplane", "sync", "--require-complete"]).unwrap();
         Cli::try_parse_from(["repoplane", "sync", "lab", "--require-complete"]).unwrap();
+        Cli::try_parse_from([
+            "repoplane",
+            "sync",
+            "lab",
+            "--no-heads",
+            "--require-complete",
+        ])
+        .unwrap();
         Cli::try_parse_from(["repoplane", "run", "wait", "syn_x", "--require-complete"]).unwrap();
     }
 

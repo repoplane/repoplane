@@ -795,7 +795,7 @@ impl Stack {
 
     /// `sync --no-heads`: a reconcile, waited for.
     pub async fn reconcile(&self, connection: &str) -> anyhow::Result<Reconcile> {
-        self.cli_json::<Reconciles>(&["sync", connection, "--no-heads", "--timeout", "20m"])
+        self.cli_json::<Report<Reconcile>>(&["sync", connection, "--no-heads", "--timeout", "20m"])
             .await?
             .one()
     }
@@ -837,33 +837,26 @@ impl Stack {
     }
 }
 
-/// What `sync --no-heads` prints with `-o json`: the reconciles.
-#[derive(Debug, serde::Deserialize)]
-pub struct Reconciles {
-    pub items: Vec<Reconcile>,
-    pub warnings: Vec<String>,
-}
-
-impl Reconciles {
-    /// The one reconcile of a command given one connection.
-    pub fn one(mut self) -> anyhow::Result<Reconcile> {
-        anyhow::ensure!(
-            self.items.len() == 1,
-            "want one reconcile, got {}: {:?}",
-            self.items.len(),
-            self.warnings
-        );
-        Ok(self.items.remove(0))
-    }
-}
-
-/// What `repo list` and `sync` print with `-o json`: the items, and what they covered per
-/// connection.
+/// What `repo list`, `sync`, `run show` and `run wait` print with `-o json`: the items, and
+/// what they covered per connection.
 #[derive(Debug, serde::Deserialize)]
 pub struct Report<T> {
     pub items: Vec<T>,
     pub summary: Summary,
     pub warnings: Vec<String>,
+}
+
+impl<T> Report<T> {
+    /// The one item of a command about one run, or one connection's.
+    pub fn one(mut self) -> anyhow::Result<T> {
+        anyhow::ensure!(
+            self.items.len() == 1,
+            "want one item, got {}: {:?}",
+            self.items.len(),
+            self.warnings
+        );
+        Ok(self.items.remove(0))
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
