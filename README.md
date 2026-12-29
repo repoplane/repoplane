@@ -139,6 +139,15 @@ or sync (`syn_…`) as it is now, in full: its children, its counts, what it cou
 it failed; with `--require-complete`, as the command that started it would have. A command given
 `--require-complete` names the `run wait … --require-complete` that picks it up.
 
+**`--timeout` is the most a command spends**: reading the connections, starting the runs and
+reading their status, all under one deadline from when it starts, however many connections, with
+no grace after it. Each connection is started and waited for on its own, so a slow one holds up
+no other. When the deadline comes, the command reports what it last knew: a run still going is
+`pending` (exit 3), and goes on in the API; `repoplane run wait <id>` waits for it again. A
+request to start a run that got no answer by then may have started it: it is `unavailable`,
+`submitted` `null`, never shown as refused. One not sent at all is `unavailable`, `submitted`
+`false`. `--timeout 0s` is refused: `--async` is the way not to wait.
+
 ```console
 $ repoplane sync lab --topic node --async    # returns once the sync is started
 repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR (lab)
@@ -167,12 +176,13 @@ row and no item:
 A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one
 read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
 reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all,
-`complete` is false and the command exits 1: nothing was done. The warnings are the lines the command also prints on stderr. A command
+`complete` is false and the command exits 1: nothing was done. The warnings are the lines the
+command also prints on stderr. A command
 whose wait cannot read a run's status still prints the run as it last read it (its row
 `unavailable`), says on stderr which `run wait` picks it up, and exits 1. A row's `submitted`
 says whether the API took the run: `false` when it refused or was never reached, `null` when a
-request was sent and no answer came. A status read is given up 15 s after the wait it asked
-for, and any other request after 90 s. Exit codes, the first that applies:
+request was sent and no answer came. A request outside a `--timeout` is given up after 90 s.
+Exit codes, the first that applies:
 
 | Exit | When |
 |------|------|

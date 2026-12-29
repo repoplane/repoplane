@@ -1092,7 +1092,7 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
     proxy.hold_listings(true);
     let first = s
         .stack
-        .cli_exit::<Report<Sync>>(&["sync", conn, "--archived", "false", "--timeout", "2s"])
+        .cli_exit::<Report<Sync>>(&["sync", conn, "--archived", "false", "--timeout", "5s"])
         .await;
     // Whatever happened, the forge answers again.
     proxy.hold_listings(false);

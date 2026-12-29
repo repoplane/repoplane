@@ -14,15 +14,12 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     token: String,
-    /// How much longer than its wait a status read may take before it is given up.
-    grace: Duration,
 }
 
-/// The longest any request may take, a status read's wait aside: adding a connection waits up
-/// to a minute on its check, the longest the API holds a write.
+/// The longest any request may take: adding a connection waits up to a minute on its check,
+/// the longest the API holds a write, and a status read waits at most 30 s. A command with a
+/// --timeout gives each request no more than what is left of it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
-/// A status read is given up this long after the wait it asked for.
-const STATUS_GRACE: Duration = Duration::from_secs(15);
 
 /// What a request that did not succeed did: whether the API did what was asked, or may have.
 /// A write's caller needs it to say whether to retry.
@@ -119,7 +116,6 @@ impl Client {
                 .build()?,
             base: format!("{}/v1", ctx.api_url.trim_end_matches('/')),
             token: ctx.token()?,
-            grace: STATUS_GRACE,
         })
     }
 
@@ -189,15 +185,12 @@ impl Client {
             .await
     }
 
-    /// A status read, given up a grace period after its wait: one without a wait as well, so a
-    /// stalled API cannot hold a command past its --timeout by more than that.
+    /// A status read, asking the API to wait up to `wait` for the run to end.
     fn status_read(
         &self,
         req: reqwest::RequestBuilder,
         wait: Option<Duration>,
     ) -> reqwest::RequestBuilder {
-        let w = wait.unwrap_or_default();
-        let req = req.timeout(w + self.grace);
         match wait {
             Some(w) => req.query(&[("wait", format!("{}s", w.as_secs()))]),
             None => req,
@@ -319,7 +312,6 @@ mod tests {
             http: reqwest::Client::new(),
             base,
             token: "t".into(),
-            grace: Duration::from_millis(300),
         }
     }
 
@@ -379,7 +371,6 @@ mod tests {
             http: reqwest::Client::new(),
             base,
             token: "t".into(),
-            grace: Duration::from_millis(300),
         };
         let e = c.create_connection(&add()).await.unwrap_err();
         assert_eq!(outcome(&e), Outcome::Unknown);
@@ -393,7 +384,6 @@ mod tests {
             http: reqwest::Client::new(),
             base,
             token: "t".into(),
-            grace: Duration::from_millis(300),
         };
         let e = c.create_connection(&add()).await.unwrap_err();
         assert_eq!(outcome(&e), Outcome::NotSent);
@@ -425,37 +415,5 @@ mod tests {
         // A read is never uncertain: it changed nothing.
         let e = gateway.connection("lab").await.unwrap_err();
         assert_eq!(outcome(&e), Outcome::Refused);
-    }
-
-    /// An API that takes a status read and never answers cannot hold the command: the read is
-    /// given up a grace period after its wait, a read without a wait as well.
-    #[tokio::test]
-    async fn a_stalled_status_read_is_given_up() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((s, _)) = listener.accept().await {
-                held.push(s);
-            }
-        });
-        let c = Client {
-            http: reqwest::Client::new(),
-            base,
-            token: "t".into(),
-            grace: Duration::from_millis(300),
-        };
-        let started = std::time::Instant::now();
-        assert!(c.sync_status("syn_x", None).await.is_err());
-        assert!(
-            c.head_refresh_status("hrf_x", Some(Duration::from_millis(200)))
-                .await
-                .is_err()
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
-        );
     }
 }

@@ -8,7 +8,10 @@ mod render;
 
 use std::io::Write as _;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use tokio::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
@@ -92,8 +95,9 @@ enum Command {
         /// Print each run's id and return without waiting; `repoplane run wait <id>` waits.
         #[arg(long = "async", id = "detach")]
         detach: bool,
-        /// How long to wait for every run, together, counted from when the command starts.
-        #[arg(long, default_value = "30m", value_parser = parse_duration)]
+        /// The most the command spends: reading the connections, starting the runs and waiting
+        /// for them, all under one deadline. Runs it started go on after it.
+        #[arg(long, default_value = "30m", value_parser = parse_timeout)]
         timeout: Duration,
         /// Exit 1 unless every connection is complete: its run succeeded and, unless
         /// --no-heads, read every HEAD it chose, none unread or left undecided by the
@@ -238,7 +242,8 @@ enum RunCmd {
     /// A head refresh or a sync is shown in full, with its coverage under -o json.
     Wait {
         id: String,
-        #[arg(long, default_value = "30m", value_parser = parse_duration)]
+        /// The most the command spends waiting; the run goes on after it.
+        #[arg(long, default_value = "30m", value_parser = parse_timeout)]
         timeout: Duration,
         /// Exit 1 unless the run is complete, as the command that started it would have.
         #[arg(long)]
@@ -265,6 +270,17 @@ impl RunKind {
         } else {
             anyhow::bail!("{id:?} is not a run id: want rec_…, hrf_… or syn_…")
         }
+    }
+}
+
+/// A --timeout: a duration, never zero, which would leave no time to start or read a run
+/// (`--async` returns without waiting).
+fn parse_timeout(s: &str) -> Result<Duration, String> {
+    match parse_duration(s)? {
+        d if d.is_zero() => Err(format!(
+            "{s:?}: a timeout of nothing; --async does not wait"
+        )),
+        d => Ok(d),
     }
 }
 
@@ -349,13 +365,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             require_complete,
         } => {
             let wait = !detach;
-            // One deadline for every run: --timeout bounds the command, not each run.
+            // One deadline for the whole command, from now: --timeout bounds the command, not
+            // each request or each run.
             let deadline = Deadline::after(timeout);
             let resume = resume.strict(require_complete);
-            let connections = match connection {
-                Some(c) => vec![api.connection(&c).await?],
-                None => api.connections().await?.items,
+            let read = async {
+                anyhow::Ok(match connection {
+                    Some(c) => vec![api.connection(&c).await?],
+                    None => api.connections().await?.items,
+                })
             };
+            let connections = deadline
+                .within(read)
+                .await
+                .context("--timeout ran out before the connections were read")??;
             let api = &api;
             if no_heads {
                 let asked = run_all(
@@ -440,8 +463,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 }
 
 /// Asks every connection for a run at once, whatever another answered (one the API refuses is
-/// reported, not the end of the command), then, with `wait`, waits for every run started under
-/// one deadline. A status that cannot be read is that connection's, not the command's.
+/// reported, not the end of the command), and with `wait`, waits for each run as soon as it is
+/// started: a slow connection holds up no other. Everything is under the one deadline; a
+/// status that cannot be read is that connection's, not the command's. In the order given.
 async fn run_all<R, S, SFut, A, AFut>(
     connections: Vec<Connection>,
     wait: bool,
@@ -451,53 +475,53 @@ async fn run_all<R, S, SFut, A, AFut>(
     ask: A,
 ) -> Vec<(Who, Asked<R>)>
 where
-    R: Covered + Clone,
+    R: Covered,
     S: Fn(Connection) -> SFut,
     SFut: std::future::Future<Output = anyhow::Result<R>>,
     A: Fn(String, Option<Duration>) -> AFut + Copy,
     AFut: std::future::Future<Output = anyhow::Result<R>>,
 {
     let submit = &submit;
-    let mut asked = join_all(connections.into_iter().map(|c| async move {
+    join_all(connections.into_iter().map(|c| async move {
         let who = Who::from(&c);
-        let a = match submit(c).await {
-            Ok(r) => {
-                started(&r.id(), &who.name);
-                Asked::Run(Box::new(r), wait)
+        if deadline.passed() {
+            let why = "--timeout ran out before it was asked".to_string();
+            return (who, Asked::NotSent(why));
+        }
+        let r = match deadline.within(submit(c)).await {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
+                let a = match not_started(&e) {
+                    Ok(why) => Asked::Refused(why),
+                    Err(u) => Asked::Uncertain(u),
+                };
+                return (who, a);
             }
-            Err(e) => match not_started(&e) {
-                Ok(why) => Asked::Refused(why),
-                Err(u) => Asked::Uncertain(u),
-            },
+            // Sent, perhaps: the API may have started it. Never asked again.
+            None => {
+                let u = Uncertain {
+                    reason: "no answer before --timeout ran out".into(),
+                    accepted: false,
+                };
+                return (who, Asked::Uncertain(u));
+            }
         };
-        (who, a)
-    }))
-    .await;
-    if !wait {
-        return asked;
-    }
-    let at: Vec<usize> = (0..asked.len())
-        .filter(|&i| matches!(asked[i].1, Asked::Run(..)))
-        .collect();
-    let runs = at
-        .iter()
-        .map(|&i| match &asked[i].1 {
-            Asked::Run(r, _) => (**r).clone(),
-            _ => unreachable!("chosen for being a run"),
-        })
-        .collect();
-    let done = wait_all(runs, deadline, resume, ask, R::id, R::status).await;
-    for (i, d) in at.into_iter().zip(done) {
-        asked[i].1 = match d {
+        let id = r.id();
+        started(&id, &who.name);
+        if !wait {
+            return (who, Asked::Run(Box::new(r), false));
+        }
+        let ask = |w| ask(id.clone(), w);
+        let a = match wait_until(&id, deadline, resume, ask, R::status, r).await {
             Ok(now) => Asked::Run(Box::new(now), true),
             Err(l) => {
-                let id = l.last.id();
                 let why = format!("{:#}", l.error);
                 Asked::Unavailable(Box::new(l.last), why, resume.command(&id))
             }
         };
-    }
-    asked
+        (who, a)
+    }))
+    .await
 }
 
 /// Prints what runs covered, a row per connection, and exits as the report decides.
@@ -580,7 +604,28 @@ where
     Fut: std::future::Future<Output = anyhow::Result<R>>,
 {
     let waited = wait.is_some();
-    let (r, lost) = fetch(id, wait, resume, ask, R::status).await?;
+    let (r, lost) = match fetch(id, wait, resume, ask, R::status).await? {
+        Some(seen) => seen,
+        None => {
+            // Not one answer before the deadline: nothing is known of the run, and nothing is
+            // made up. Its id is all there is.
+            let w = format!(
+                "{id}: no status read before --timeout ran out; `{}` picks it up",
+                resume.command(id)
+            );
+            warn(std::slice::from_ref(&w));
+            let report: coverage::Report<R, coverage::Coverage> = coverage::Report {
+                items: Vec::new(),
+                summary: coverage::Summary {
+                    complete: false,
+                    connections: Vec::new(),
+                },
+                warnings: vec![w],
+            };
+            print(out, String::new(), &report)?;
+            return Ok(ExitCode::from(coverage::Exit::Unfinished.code()));
+        }
+    };
     let c: Who = (&r).into();
     let a = match lost {
         None => Asked::Run(Box::new(r), waited),
@@ -594,28 +639,32 @@ where
 }
 
 /// The run's state now, or, given a deadline, once it ends or the deadline passes. A first
-/// read that fails is the command's error: nothing is known of the run. A later one leaves the
-/// run as last seen, with the error.
+/// read that fails is the command's error: nothing is known of the run; one the deadline cut
+/// off is `None`. A later one leaves the run as last seen, with the error.
 async fn fetch<T, F, Fut>(
     id: &str,
     wait: Option<Deadline>,
     resume: &Resume,
     ask: F,
     status: impl Fn(&T) -> RunStatus,
-) -> anyhow::Result<(T, Option<anyhow::Error>)>
+) -> anyhow::Result<Option<(T, Option<anyhow::Error>)>>
 where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
-    let now = ask(None).await?;
-    match wait {
-        None => Ok((now, None)),
-        Some(_) if status(&now).is_terminal() => Ok((now, None)),
-        Some(deadline) => match wait_until(id, deadline, resume, ask, status, now).await {
-            Ok(r) => Ok((r, None)),
-            Err(l) => Ok((l.last, Some(l.error))),
+    let Some(deadline) = wait else {
+        return Ok(Some((ask(None).await?, None)));
+    };
+    let Some(now) = deadline.within(ask(None)).await else {
+        return Ok(None);
+    };
+    let now = now?;
+    Ok(Some(
+        match wait_until(id, deadline, resume, ask, status, now).await {
+            Ok(r) => (r, None),
+            Err(l) => (l.last, Some(l.error)),
         },
-    }
+    ))
 }
 
 /// A wait whose status read failed: the run as last seen (by the ask before, or as it was
@@ -626,33 +675,8 @@ struct Lost<T> {
     error: anyhow::Error,
 }
 
-/// Waits for every run at once, each as `wait_until` does, under the one deadline: the command
-/// ends by its --timeout and one status read's grace, however many runs it waits for. The
-/// results are in the order of `runs`.
-async fn wait_all<T, F, Fut>(
-    runs: Vec<T>,
-    deadline: Deadline,
-    resume: &Resume,
-    ask: F,
-    id: impl Fn(&T) -> String,
-    status: impl Fn(&T) -> RunStatus + Copy,
-) -> Vec<Result<T, Lost<T>>>
-where
-    F: Fn(String, Option<Duration>) -> Fut + Copy,
-    Fut: std::future::Future<Output = anyhow::Result<T>>,
-{
-    join_all(runs.into_iter().map(|r| {
-        let id = id(&r);
-        async move {
-            let ask = |w| ask(id.clone(), w);
-            wait_until(&id, deadline, resume, ask, status, r).await
-        }
-    }))
-    .await
-}
-
-/// When a command's --timeout runs out. Several waits in one command share one, so the
-/// timeout bounds the command, not each run.
+/// When a command's --timeout runs out: one instant, from when it started, for everything it
+/// does, however many runs it waits for.
 #[derive(Clone, Copy, Debug)]
 struct Deadline(Option<Instant>);
 
@@ -667,11 +691,25 @@ impl Deadline {
             d.saturating_duration_since(Instant::now())
         })
     }
+
+    fn passed(self) -> bool {
+        self.left().is_zero()
+    }
+
+    /// `fut`, unless the deadline passes first: then `None`, and `fut` is dropped, with the
+    /// request it was making.
+    async fn within<F: std::future::Future>(self, fut: F) -> Option<F::Output> {
+        match self.0 {
+            None => Some(fut.await),
+            Some(at) => tokio::time::timeout_at(at, fut).await.ok(),
+        }
+    }
 }
 
 /// Asks with a long wait, again and again, until the run's status is terminal or the deadline
-/// has passed. `last` is the run as already seen (as it was started, or first read); each read
-/// replaces it, so a read that fails gives back the latest one, never an older one.
+/// passes, and never past it: an ask still unanswered then is dropped, and none is made after.
+/// `last` is the run as already seen (as it was started, or first read); each read replaces it,
+/// so a read that fails, or that the deadline cuts off, gives back the latest one.
 async fn wait_until<T, F, Fut>(
     id: &str,
     deadline: Deadline,
@@ -684,35 +722,33 @@ where
     F: Fn(Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
+    let out_of_time = |last: T| -> Result<T, Lost<T>> {
+        eprintln!(
+            "repoplane: {id} still {} when --timeout ran out; it goes on: `{}` picks it up",
+            status(&last).as_str(),
+            resume.command(id)
+        );
+        Ok(last)
+    };
     // A run already ended is not asked about again.
     if status(&last).is_terminal() {
         return Ok(last);
     }
     loop {
         let left = deadline.left();
-        // The API waits in whole seconds, at most 30 per ask. Under a second left is the
-        // deadline: one last look without waiting, so runs past it, one per connection in a
-        // refresh, each cost a request and no wait.
-        if left < Duration::from_secs(1) {
-            let r = match ask(None).await {
-                Ok(r) => r,
-                Err(error) => return Err(Lost { last, error }),
-            };
-            let st = status(&r);
-            if !st.is_terminal() {
-                eprintln!(
-                    "repoplane: {id} still {} when --timeout ran out; it goes on: `{}` picks \
-                     it up",
-                    st.as_str(),
-                    resume.command(id)
-                );
-            }
-            return Ok(r);
+        if left.is_zero() {
+            return out_of_time(last);
         }
-        match ask(Some(left.min(Duration::from_secs(30)))).await {
-            Ok(r) if status(&r).is_terminal() => return Ok(r),
-            Ok(r) => last = r,
-            Err(error) => return Err(Lost { last, error }),
+        // The API waits in whole seconds, at most 30 per ask, and is asked to answer a second
+        // before the deadline. Under two seconds left, one last look without waiting.
+        let wait = (left >= Duration::from_secs(2))
+            .then(|| (left - Duration::from_secs(1)).min(Duration::from_secs(30)));
+        match deadline.within(ask(wait)).await {
+            None => return out_of_time(last),
+            Some(Ok(r)) if status(&r).is_terminal() => return Ok(r),
+            Some(Ok(r)) if wait.is_none() => return out_of_time(r),
+            Some(Ok(r)) => last = r,
+            Some(Err(error)) => return Err(Lost { last, error }),
         }
     }
 }
@@ -944,12 +980,92 @@ mod tests {
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
-    /// A wait whose deadline has passed asks once without waiting, and returns what it read,
-    /// terminal or not: `--timeout 0s` and a deadline spent with under a second left alike.
-    #[tokio::test]
-    async fn a_spent_deadline_asks_once_without_waiting() {
-        for timeout in [Duration::ZERO, Duration::from_millis(500)] {
-            for st in [RunStatus::Running, RunStatus::Failed, RunStatus::Succeeded] {
+    fn conn(name: &str) -> Connection {
+        Connection {
+            id: repoplane_proto::id::ConnectionId::new(),
+            name: name.into(),
+            forge: repoplane_proto::ForgeKind::Github,
+            org: "acme".into(),
+            base_url: String::new(),
+            auth: AuthMode::Token,
+            queue: "q".into(),
+            created_at: chrono::Utc::now(),
+            repositories: 0,
+            last_reconciled_at: Some(chrono::Utc::now()),
+            heads_observed: 0,
+            heads_never_observed: 0,
+            oldest_head_read_at: None,
+            check: None,
+        }
+    }
+
+    fn rec(c: &Connection, status: RunStatus) -> repoplane_proto::api::Reconcile {
+        repoplane_proto::api::Reconcile {
+            id: repoplane_proto::id::ReconcileId::new(),
+            connection_id: c.id,
+            connection_name: c.name.clone(),
+            forge: c.forge,
+            status,
+            discovered: 0,
+            recorded: 0,
+            inaccessible: 0,
+            error: None,
+            requested_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    /// Reads that answer slowly, or not at all, never take the wait past the deadline: the one
+    /// cut off is dropped, none is made after it, and the run is as last read. No grace.
+    #[tokio::test(start_paused = true)]
+    async fn slow_reads_stop_at_the_deadline() {
+        // The API answers each read 3 s late; then holds one well past what it was asked.
+        for late in [Duration::from_secs(3), Duration::from_secs(60)] {
+            let started = Instant::now();
+            let deadline = Deadline::after(Duration::from_secs(5));
+            let asked = std::sync::Mutex::new(Vec::new());
+            let r = wait_until(
+                "syn_x",
+                deadline,
+                &Resume::new(None, None),
+                |w| {
+                    asked.lock().unwrap().push((started.elapsed(), w));
+                    async move {
+                        tokio::time::sleep(late).await;
+                        Ok(RunStatus::Running)
+                    }
+                },
+                |s| *s,
+                RunStatus::Queued,
+            )
+            .await
+            .unwrap();
+            assert_eq!(started.elapsed(), Duration::from_secs(5), "{late:?}");
+            let asked = asked.into_inner().unwrap();
+            assert!(asked.iter().all(|(at, _)| *at < Duration::from_secs(5)));
+            if late == Duration::from_secs(3) {
+                // Read once, at 3 s: the run is as that read said.
+                assert_eq!(r, RunStatus::Running);
+                assert_eq!(asked.len(), 2, "{asked:?}");
+                assert_eq!(asked[0].1, Some(Duration::from_secs(4)));
+            } else {
+                // Never answered: as it was started.
+                assert_eq!(r, RunStatus::Queued);
+                assert_eq!(asked.len(), 1, "{asked:?}");
+            }
+        }
+    }
+
+    /// Under two seconds left, one last look without waiting, and nothing after it; a deadline
+    /// already passed asks nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_spent_deadline_asks_at_most_once_without_waiting() {
+        for (timeout, want) in [
+            (Duration::from_millis(1500), vec![None]),
+            (Duration::ZERO, vec![]),
+        ] {
+            for st in [RunStatus::Running, RunStatus::Succeeded] {
                 let asked = std::sync::Mutex::new(Vec::new());
                 let r = wait_until(
                     "hrf_x",
@@ -964,79 +1080,132 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(r, st);
-                assert_eq!(*asked.lock().unwrap(), vec![None], "{timeout:?} {st:?}");
+                let seen = if want.is_empty() {
+                    RunStatus::Queued
+                } else {
+                    st
+                };
+                assert_eq!(r, seen, "{timeout:?}");
+                assert_eq!(*asked.lock().unwrap(), want, "{timeout:?} {st:?}");
             }
         }
     }
 
-    /// Several runs share one deadline, as `sync` across connections does: once
-    /// the first has spent it, every other asks without waiting, and no ask waits past what is
-    /// left.
-    #[tokio::test]
-    async fn runs_share_one_deadline() {
-        let deadline = Deadline::after(Duration::from_millis(1500));
-        let resume = Resume::new(None, None);
-        let asked = std::sync::Mutex::new(Vec::new());
+    /// Each connection is started, then waited for, on its own, under the one deadline: one
+    /// slow to start holds up no other; one never answered may have started; one refused did
+    /// not. Rows stay in the order of the connections, whatever ended first.
+    #[tokio::test(start_paused = true)]
+    async fn each_connection_runs_on_its_own_under_one_deadline() {
         let started = Instant::now();
-        for id in ["hrf_a", "hrf_b", "hrf_c"] {
-            let r = wait_until(
-                id,
-                deadline,
-                &resume,
-                |w| {
-                    asked.lock().unwrap().push((id, w));
-                    let left = deadline.left();
-                    async move {
-                        if let Some(w) = w {
-                            // `left` is read a moment after `wait_until` read it.
-                            let slack = Duration::from_millis(10);
-                            assert!(w <= left + slack, "asked to wait {w:?} with {left:?} left");
-                            // The API holds the ask as long as it was told to.
-                            tokio::time::sleep(w).await;
-                        }
-                        Ok(RunStatus::Running)
-                    }
-                },
-                |s| *s,
-                RunStatus::Queued,
-            )
+        let deadline = Deadline::after(Duration::from_secs(10));
+        let cs = vec![conn("slow"), conn("fast"), conn("refused"), conn("long")];
+        let read_at = std::sync::Mutex::new(Vec::new());
+        let asked = run_all(
+            cs,
+            true,
+            deadline,
+            &Resume::new(None, None),
+            |c| async move {
+                match c.name.as_str() {
+                    "slow" => tokio::time::sleep(Duration::from_secs(600)).await,
+                    "refused" => anyhow::bail!("a reconcile of refused is already running"),
+                    _ => {}
+                }
+                Ok(rec(&c, RunStatus::Queued))
+            },
+            |_, w| {
+                read_at.lock().unwrap().push(started.elapsed());
+                async move {
+                    let w = w.unwrap_or_default();
+                    tokio::time::sleep(w).await;
+                    Ok(rec(&conn("x"), RunStatus::Running))
+                }
+            },
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        let names: Vec<&str> = asked.iter().map(|(w, _)| w.name.as_str()).collect();
+        assert_eq!(names, ["slow", "fast", "refused", "long"]);
+        assert!(matches!(&asked[0].1, Asked::Uncertain(u) if !u.accepted));
+        assert!(matches!(&asked[1].1, Asked::Run(r, true) if r.status == RunStatus::Running));
+        assert!(matches!(&asked[2].1, Asked::Refused(_)));
+        // Polled from the start, not once the slow connection answered.
+        let read_at = read_at.into_inner().unwrap();
+        assert_eq!(read_at.first(), Some(&Duration::ZERO));
+        assert!(read_at.iter().all(|t| *t < Duration::from_secs(10)));
+
+        let report = coverage::report(asked);
+        let row = |i: usize| &report.summary.connections[i];
+        assert_eq!(row(0).status, coverage::Status::Unavailable);
+        assert_eq!(row(0).submitted, None);
+        assert_eq!(row(1).status, coverage::Status::Pending);
+        assert_eq!(row(1).submitted, Some(true));
+        assert!(row(1).run.is_some());
+        assert_eq!(row(2).submitted, Some(false));
+        // A start that may have happened outranks a wait that ran out.
+        assert_eq!(report.exit(true, true), coverage::Exit::Failed);
+    }
+
+    /// A deadline passed before a connection is asked: nothing is sent, and the row says so.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_past_the_deadline() {
+        let sent = std::sync::atomic::AtomicU32::new(0);
+        let asked = run_all(
+            vec![conn("lab")],
+            true,
+            Deadline::after(Duration::ZERO),
+            &Resume::new(None, None),
+            |c| {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok(rec(&c, RunStatus::Queued)) }
+            },
+            |_, _| async { anyhow::bail!("asked") },
+        )
+        .await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let report = coverage::report(asked);
+        let row = &report.summary.connections[0];
+        assert_eq!(row.status, coverage::Status::Unavailable);
+        assert_eq!(row.submitted, Some(false));
+        assert!(row.run.is_none());
+    }
+
+    /// `run wait` whose first read the deadline cuts off has nothing to show, and makes none
+    /// up; a read that fails before it is the command's error.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_read_cut_off_knows_nothing() {
+        let deadline = Some(Deadline::after(Duration::from_secs(3)));
+        let resume = Resume::new(None, None);
+        let never = |_| async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(RunStatus::Running)
+        };
+        let started = Instant::now();
+        let r = fetch("syn_x", deadline, &resume, never, |s| *s)
             .await
             .unwrap();
-            assert_eq!(r, RunStatus::Running);
-        }
-        // The one long poll, then nothing: well under the 1 s each ask used to add per run.
-        assert!(started.elapsed() < Duration::from_millis(2000));
-        let asked = asked.into_inner().unwrap();
-        assert_eq!(asked.len(), 4, "{asked:?}");
-        assert!(asked[0].0 == "hrf_a" && asked[0].1.is_some(), "{asked:?}");
-        assert_eq!(
-            &asked[1..],
-            &[("hrf_a", None), ("hrf_b", None), ("hrf_c", None)]
+        assert!(r.is_none());
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        let refused = |_| async { Err::<RunStatus, _>(anyhow::anyhow!("404")) };
+        assert!(
+            fetch("syn_x", deadline, &resume, refused, |s| *s)
+                .await
+                .is_err()
         );
     }
 
-    /// Runs are waited for at once: the last look at each, past the deadline, is made together,
-    /// so a slow API costs the command one slow read, not one per run.
-    #[tokio::test]
-    async fn runs_are_waited_for_together() {
-        let deadline = Deadline::after(Duration::from_millis(1000));
-        let resume = Resume::new(None, None);
-        let started = Instant::now();
-        let ask = |_id: String, w: Option<Duration>| async move {
-            match w {
-                Some(w) => tokio::time::sleep(w).await,
-                // The API is slow to answer a plain read.
-                None => tokio::time::sleep(Duration::from_millis(2000)).await,
-            }
-            Ok(RunStatus::Running)
-        };
-        let runs = vec![RunStatus::Queued; 3];
-        let done = wait_all(runs, deadline, &resume, ask, |_| "syn_x".into(), |s| *s).await;
-        assert!(done.iter().all(|d| matches!(d, Ok(RunStatus::Running))));
-        // One after another: 1 s, then 2 s per run, 7 s in all.
-        let took = started.elapsed();
-        assert!(took < Duration::from_millis(4000), "took {took:?}");
+    #[test]
+    fn a_timeout_of_nothing_is_an_invalid_argument() {
+        for args in [
+            &["sync", "--timeout", "0s"][..],
+            &["sync", "lab", "--no-heads", "--timeout", "0"],
+            &["run", "wait", "syn_x", "--timeout", "0m"],
+        ] {
+            let argv = std::iter::once(&"repoplane").chain(args);
+            let e = Cli::try_parse_from(argv).err().expect("refused");
+            assert_eq!(e.exit_code(), 2, "{args:?}");
+        }
+        Cli::try_parse_from(["repoplane", "sync", "--timeout", "1s"]).unwrap();
     }
 
     #[test]

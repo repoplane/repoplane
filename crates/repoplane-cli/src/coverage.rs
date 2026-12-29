@@ -49,7 +49,8 @@ pub enum Status {
     Failed,
     /// The refresh has not finished: what it read is not known yet.
     Pending,
-    /// The refresh started, but its status could not be read: it may be going or done.
+    /// The run started, but its status could not be read: it may be going or done. Or its
+    /// request got no answer, so it may have started; or --timeout ran out before it was sent.
     Unavailable,
     /// The connection was never reconciled: its inventory is not known, so neither is what a
     /// selector chooses from it.
@@ -342,6 +343,8 @@ pub struct Uncertain {
 pub enum Asked<R> {
     /// The API refused it, or was never reached: nothing was started.
     Refused(String),
+    /// Never asked: --timeout ran out first. Nothing was started, and nothing failed.
+    NotSent(String),
     /// The run may have been started, or was, but nothing of it is known.
     Uncertain(Uncertain),
     /// The run, as last seen; `waited` when the command waited for it.
@@ -414,6 +417,12 @@ pub fn report<R: Covered, W: Into<Who>>(asked: Vec<(W, Asked<R>)>) -> Report<R, 
                 row.status = Status::Failed;
                 row.submitted = Some(false);
                 row.reason = Some(e);
+            }
+            Asked::NotSent(why) => {
+                warnings.push(format!("no {} for {}: {why}", R::KIND, c.name));
+                row.status = Status::Unavailable;
+                row.submitted = Some(false);
+                row.reason = Some(why);
             }
             Asked::Uncertain(u) => {
                 warnings.push(uncertain(&c, R::KIND, &u));
