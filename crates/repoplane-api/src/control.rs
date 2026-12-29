@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use repoplane_flow::activities::{
     PlanScan, ReconcileFailed, RecordHeads, RecordPage, RecordScan, RefreshFailed, ScanFailed,
-    ScanPlan, SyncFailed, Todo,
+    ScanSlice, ScanStart, SyncFailed, Todo,
 };
 use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
-use repoplane_proto::inventory::{HeadTarget, SyncHeads, UnseenRepo};
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot, SyncHeads, UnseenRepo};
 use repoplane_store::{Store, StoreError};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -159,8 +159,17 @@ impl ControlActivities {
         self: Arc<Self>,
         _ctx: ActivityContext,
         id: ScanId,
-    ) -> Result<(bool, ScanPlan), ActivityError> {
+    ) -> Result<ScanStart, ActivityError> {
         self.store.start_scan(id).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::ScanTargets)]
+    pub async fn scan_targets(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ScanSlice,
+    ) -> Result<Vec<RepoSnapshot>, ActivityError> {
+        self.store.scan_targets(&input).await.map_err(failure)
     }
 
     #[activity(definition = repoplane_flow::activities::control_defs::PlanScan)]

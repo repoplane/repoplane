@@ -58,16 +58,15 @@ pub struct ScanInput {
     pub connection: ConnectionSpec,
 }
 
-/// One slice of a scan's targets, run as a child workflow: every rule of the scan once, and
-/// per target the indices of those that select it.
+/// One slice of a scan's repositories, run as a child workflow: every rule of the scan once,
+/// and which repositories, which the slice reads itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanSliceInput {
-    pub scan: ScanId,
     pub connection: ConnectionSpec,
     /// Evaluate every target, whatever results its revision has.
     pub force: bool,
     pub checks: Vec<activities::ScanCheck>,
-    pub targets: Vec<activities::ScanTarget>,
+    pub slice: activities::ScanSlice,
 }
 
 /// One slice of a reconcile's lookups by id, run as a child workflow.

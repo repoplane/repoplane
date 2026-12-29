@@ -315,10 +315,13 @@ Where the first slice differs from the text above, and why:
   version or the inventory's HEAD is not the revision it checked: a newer commit, a repository
   seen empty since, or none (its default branch changed). A superseded target reads `unread`
   in `repo list`, as every target the scan could not check does.
-- **Not yet:** a fetch
-  has a timeout (120 s, then `error: fetch_timeout`) but no byte budget, since a file check reads
-  no blob; and `start_scan` returns every target at once, so a scan has the head refresh's limit
-  of about 6,600 targets until slices read their own.
+- **Payloads are bounded by size, not counts alone.** Slices read their own repositories
+  (none holds the whole scan), and are sized by their history (at most 500 repositories, fewer
+  as the checks grow); verdicts are recorded in batches of at most 512 KiB; a check is at most
+  4 KiB as JSON; evidence and unread reasons at most 1,000 characters; a fetch that could not
+  be made is one verdict for every check, said once.
+- **Not yet:** a fetch has a timeout (120 s, then `error: fetch_timeout`) but no byte budget,
+  since a file check reads no blob.
 
 ## Proposed first slice
 

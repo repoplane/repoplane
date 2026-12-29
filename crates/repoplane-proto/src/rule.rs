@@ -83,14 +83,28 @@ impl Check {
         match (path.is_empty(), &glob) {
             (true, None) => Err("a file check needs `path` or `glob`".into()),
             (false, Some(_)) => Err("a file check takes `path` or `glob`, not both".into()),
-            _ => Ok(Check {
-                file: self.file,
-                path,
-                glob,
-            }),
+            _ => {
+                let check = Check {
+                    file: self.file,
+                    path,
+                    glob,
+                };
+                // Every slice of a scan carries every check: their size is bounded, not their
+                // number alone.
+                let size = serde_json::to_vec(&check).map_or(0, |b| b.len());
+                if size > MAX_CHECK_BYTES {
+                    return Err(format!(
+                        "the check is {size} bytes as JSON; at most {MAX_CHECK_BYTES}"
+                    ));
+                }
+                Ok(check)
+            }
         }
     }
 }
+
+/// The most a check may weigh, as canonical JSON.
+pub const MAX_CHECK_BYTES: usize = 4096;
 
 /// A rule as written in a rules file and sent to `PUT /v1/rules`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

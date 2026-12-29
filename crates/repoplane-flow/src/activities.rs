@@ -14,7 +14,7 @@ use repoplane_proto::inventory::{
     ConnectionSpec, HeadTarget, ObservedHead, RepoSnapshot, SyncHeads, UnseenRepo,
 };
 pub use repoplane_proto::scan::work::{
-    Evaluated, Observation, PlanScan, RecordScan, ScanCheck, ScanPlan, ScanTarget, TargetResult,
+    Evaluated, Observation, PlanScan, RecordScan, ScanCheck, ScanSlice, ScanStart, TargetResult,
     Todo,
 };
 
@@ -223,9 +223,16 @@ impl Control {
         unimplemented!()
     }
 
-    /// Marks the scan running and returns its frozen rules and targets.
+    /// Marks the scan running and returns its frozen rules and how many repositories it
+    /// targets.
     #[activity]
-    pub fn start_scan(input: ScanId) -> Result<(bool, ScanPlan), ActivityError> {
+    pub fn start_scan(input: ScanId) -> Result<ScanStart, ActivityError> {
+        unimplemented!()
+    }
+
+    /// One slice of the scan's repositories, the same however often asked.
+    #[activity]
+    pub fn scan_targets(input: ScanSlice) -> Result<Vec<RepoSnapshot>, ActivityError> {
         unimplemented!()
     }
 

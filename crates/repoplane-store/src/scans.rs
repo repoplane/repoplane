@@ -9,7 +9,9 @@ use repoplane_proto::api::Connection;
 use repoplane_proto::id::{ConnectionId, RuleId, RuleVersionId, ScanId};
 use repoplane_proto::inventory::{RepoSnapshot, UnreadKind};
 use repoplane_proto::rule::Rule;
-use repoplane_proto::scan::work::{PlanScan, RecordScan, ScanCheck, ScanPlan, ScanTarget, Todo};
+use repoplane_proto::scan::work::{
+    Evaluated, PlanScan, RecordScan, ScanCheck, ScanSlice, ScanStart, Todo,
+};
 use repoplane_proto::scan::{
     EMPTY, FINDINGS_SHOWN, Finding, MAX_RULES, Outcome, RequestScan, Scan, ScanRule,
 };
@@ -70,7 +72,6 @@ struct TargetRow {
     empty: bool,
     web_url: Option<String>,
     locator: String,
-    versions: Vec<Uuid>,
 }
 
 /// What a HEAD read says a target is: the observation, its revision when it has one, and
@@ -280,10 +281,9 @@ impl Store {
         })
     }
 
-    /// Marks the scan running and returns what it froze: every rule version once, and each
-    /// target with the rules that select it. A repository gone inaccessible since, or with no
-    /// locator, is not read; its targets stay unchecked.
-    pub async fn start_scan(&self, scan: ScanId) -> Result<(bool, ScanPlan)> {
+    /// Marks the scan running and returns its frozen rules, ordered by version, and how many
+    /// repositories it targets: each slice reads its own with [`Store::scan_targets`].
+    pub async fn start_scan(&self, scan: ScanId) -> Result<ScanStart> {
         let force: Option<bool> = sqlx::query_scalar(
             "update scans set status = 'running', started_at = coalesce(started_at, now())
              where id = $1 and status in ('queued', 'running')
@@ -302,11 +302,6 @@ impl Store {
         .bind(scan.uuid())
         .fetch_all(&self.pool)
         .await?;
-        let index: HashMap<Uuid, u16> = checks
-            .iter()
-            .enumerate()
-            .map(|(i, (v, _, _))| (*v, i as u16))
-            .collect();
         let checks = checks
             .into_iter()
             .map(|(v, evaluator_version, check)| {
@@ -319,40 +314,54 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows: Vec<TargetRow> = sqlx::query_as(
-            "select r.external_id, r.full_name, r.name, r.default_branch,
-                    r.archived, r.topics, r.empty, r.web_url, r.locator,
-                    array_agg(t.rule_version_id order by t.rule_version_id) as versions
-             from scan_targets t join repositories r on r.id = t.repository_id
-             where t.scan_id = $1 and r.status = 'active' and r.locator <> ''
-             group by r.id
-             order by r.full_name",
+        let repositories: i64 = sqlx::query_scalar(
+            "select count(distinct repository_id) from scan_targets where scan_id = $1",
         )
         .bind(scan.uuid())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ScanStart {
+            force,
+            checks,
+            repositories: u32::try_from(repositories)
+                .map_err(|_| StoreError::Invalid(format!("scan {scan}: too many targets")))?,
+        })
+    }
+
+    /// One slice of the scan's repositories: by repository id among those frozen with the scan,
+    /// so a slice asked again is the same slice. Of those, the ones still active with a locator
+    /// are returned; the others stay unchecked.
+    pub async fn scan_targets(&self, s: &ScanSlice) -> Result<Vec<RepoSnapshot>> {
+        let rows: Vec<TargetRow> = sqlx::query_as(
+            "with slice as (
+                 select distinct repository_id from scan_targets where scan_id = $1
+                 order by repository_id offset $2 limit $3
+             )
+             select r.external_id, r.full_name, r.name, r.default_branch,
+                    r.archived, r.topics, r.empty, r.web_url, r.locator
+             from slice join repositories r on r.id = slice.repository_id
+             where r.status = 'active' and r.locator <> ''
+             order by r.id",
+        )
+        .bind(s.scan.uuid())
+        .bind(i64::from(s.offset))
+        .bind(i64::from(s.limit))
         .fetch_all(&self.pool)
         .await?;
-        let targets = rows
+        Ok(rows
             .into_iter()
-            .map(|t| ScanTarget {
-                rules: t
-                    .versions
-                    .iter()
-                    .filter_map(|v| index.get(v).copied())
-                    .collect(),
-                repo: RepoSnapshot {
-                    external_id: t.external_id,
-                    full_name: t.full_name,
-                    name: t.name,
-                    default_branch: t.default_branch,
-                    archived: t.archived,
-                    topics: t.topics,
-                    empty: t.empty,
-                    web_url: t.web_url,
-                    locator: t.locator,
-                },
+            .map(|t| RepoSnapshot {
+                external_id: t.external_id,
+                full_name: t.full_name,
+                name: t.name,
+                default_branch: t.default_branch,
+                archived: t.archived,
+                topics: t.topics,
+                empty: t.empty,
+                web_url: t.web_url,
+                locator: t.locator,
             })
-            .collect();
-        Ok((force, ScanPlan { checks, targets }))
+            .collect())
     }
 
     /// Records what each target's HEAD read found, reuses the results its revision already
@@ -479,13 +488,29 @@ impl Store {
             let Some(repo) = ids.get(&t.external_id) else {
                 continue;
             };
-            let revision = t.evaluated.revision.as_deref();
-            for (i, v) in &t.evaluated.verdicts {
+            let (revision, verdicts) = match &t.evaluated {
+                Evaluated::Tree { revision, verdicts } => (revision.as_str(), verdicts),
+                Evaluated::Unfetched(v) => {
+                    // Said once for every check this repository had left to evaluate.
+                    sqlx::query(
+                        "update scan_targets set outcome = $3, cached = false, reason = $4
+                         where scan_id = $1 and repository_id = $2 and outcome = 'unchecked'",
+                    )
+                    .bind(r.scan.uuid())
+                    .bind(repo)
+                    .bind(v.outcome.as_str())
+                    .bind(&v.reason)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
+                }
+            };
+            for (i, v) in verdicts {
                 let Some(version) = r.checks.get(*i as usize) else {
                     continue;
                 };
                 let result: Option<Uuid> = match revision {
-                    Some(rev) if v.outcome.is_result() => {
+                    rev if v.outcome.is_result() => {
                         sqlx::query_scalar(
                             "with put as (
                                  insert into check_results
@@ -517,12 +542,11 @@ impl Store {
                     }
                     _ => None,
                 };
-                let moved = revision.is_some_and(|rev| rev != t.observed);
-                let (outcome, why) = if moved {
+                let (outcome, why) = if revision != t.observed {
                     let why = format!(
                         "the branch moved from {} to {} while the scan ran",
                         short(&t.observed),
-                        short(revision.unwrap_or_default())
+                        short(revision)
                     );
                     (Outcome::Superseded, Some(why))
                 } else {

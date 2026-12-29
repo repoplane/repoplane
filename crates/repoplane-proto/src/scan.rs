@@ -112,6 +112,29 @@ pub mod reason {
     pub const EVALUATOR_UNSUPPORTED: &str = "evaluator_unsupported";
 }
 
+/// The most characters of evidence a verdict carries, path or reason: a verdict is evidence,
+/// never content, and a scan's payloads are bounded by its verdicts' size.
+pub const MAX_EVIDENCE: usize = 1000;
+
+/// `s` cut to [`MAX_EVIDENCE`] characters.
+pub fn evidence(mut s: String) -> String {
+    if let Some((i, _)) = s.char_indices().nth(MAX_EVIDENCE) {
+        s.truncate(i);
+    }
+    s
+}
+
+impl Verdict {
+    /// The verdict with its reason and path cut to [`MAX_EVIDENCE`] characters.
+    pub fn bounded(self) -> Self {
+        Verdict {
+            outcome: self.outcome,
+            reason: self.reason.map(evidence),
+            path: self.path.map(evidence),
+        }
+    }
+}
+
 /// Evaluates a check against the entries of a tree (every file and directory, by its path from
 /// the root). One of `path` there, or an entry the glob matches, is what `exists` wants and
 /// `absent` does not; the evidence is the first such path.
@@ -130,6 +153,7 @@ pub fn evaluate(check: &Check, entries: &[String]) -> Verdict {
         reason: reason.map(str::to_string),
         path: hit,
     }
+    .bounded()
 }
 
 /// Whether `path` matches `pattern`, segment by segment: `**` is any number of directories,
@@ -281,7 +305,7 @@ pub mod work {
 
     use super::Verdict;
     use crate::id::{RuleVersionId, ScanId};
-    use crate::inventory::{ObservedHead, RepoSnapshot};
+    use crate::inventory::ObservedHead;
     use crate::rule::Check;
 
     /// A rule version a scan evaluates, as frozen: never "the current rule".
@@ -292,27 +316,37 @@ pub mod work {
         pub check: Check,
     }
 
-    /// A repository a scan checks, and the rules (indices into the scan's checks) that select it.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct ScanTarget {
-        pub repo: RepoSnapshot,
-        pub rules: Vec<u16>,
-    }
-
-    /// What `start_scan` hands the workflow: every rule once, and the targets.
+    /// What `start_scan` hands the workflow: whether it is forced, every rule once, and how
+    /// many repositories the scan targets. Each slice reads its own (`scan_targets`): no
+    /// payload holds every target, and none holds a rule list per target.
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct ScanPlan {
+    pub struct ScanStart {
+        pub force: bool,
         pub checks: Vec<ScanCheck>,
-        pub targets: Vec<ScanTarget>,
+        pub repositories: u32,
     }
 
-    /// What evaluating found: the revision evaluated, and a verdict per rule. With no revision,
-    /// the tree could not be fetched, and every verdict says why (unread, missing branch,
-    /// inaccessible, or an error).
+    /// One slice of a scan's repositories: in a fixed order, frozen with the scan, so a slice
+    /// replayed or retried is the same slice.
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct Evaluated {
-        pub revision: Option<String>,
-        pub verdicts: Vec<(u16, Verdict)>,
+    pub struct ScanSlice {
+        pub scan: ScanId,
+        pub offset: u32,
+        pub limit: u32,
+    }
+
+    /// What evaluating found.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Evaluated {
+        /// The tree at this revision, and a verdict per check.
+        Tree {
+            revision: String,
+            verdicts: Vec<(u16, Verdict)>,
+        },
+        /// The tree could not be fetched: one verdict, why (unread, missing branch,
+        /// inaccessible, or an error), for every check left, said once.
+        Unfetched(Verdict),
     }
 
     /// A slice's observations, for `plan_scan`: per target, its HEAD as read now.
@@ -327,7 +361,6 @@ pub mod work {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Observation {
         pub external_id: String,
-        pub rules: Vec<u16>,
         pub head: ObservedHead,
     }
 

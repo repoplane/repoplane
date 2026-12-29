@@ -1323,6 +1323,36 @@ async fn a_rule_batch_is_all_or_nothing(store: &Store) {
     assert!(store.rules().await.unwrap().is_empty());
 }
 
+/// A started scan, as its workflow sees it: its rules, and every slice's targets.
+struct Plan {
+    force: bool,
+    checks: Vec<repoplane_proto::scan::work::ScanCheck>,
+    targets: Vec<RepoSnapshot>,
+}
+
+async fn started(store: &Store, scan: repoplane_proto::id::ScanId) -> Plan {
+    let start = store.start_scan(scan).await.unwrap();
+    let mut targets = Vec::new();
+    for offset in (0..start.repositories).step_by(2) {
+        // Slices of two, to read them as several slices do.
+        targets.extend(
+            store
+                .scan_targets(&repoplane_proto::scan::work::ScanSlice {
+                    scan,
+                    offset,
+                    limit: 2,
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    Plan {
+        force: start.force,
+        checks: start.checks,
+        targets,
+    }
+}
+
 fn verdict(outcome: Outcome) -> Verdict {
     Verdict {
         outcome,
@@ -1332,18 +1362,14 @@ fn verdict(outcome: Outcome) -> Verdict {
 }
 
 /// A scan's observations for `plan_scan`, from HEADs by forge id.
-fn observed(
-    plan: &repoplane_proto::scan::work::ScanPlan,
-    heads: &[ObservedHead],
-) -> Vec<Observation> {
+fn observed(plan: &Plan, heads: &[ObservedHead]) -> Vec<Observation> {
     plan.targets
         .iter()
         .map(|t| Observation {
-            external_id: t.repo.external_id.clone(),
-            rules: t.rules.clone(),
+            external_id: t.external_id.clone(),
             head: heads
                 .iter()
-                .find(|h| h.external_id == t.repo.external_id)
+                .find(|h| h.external_id == t.external_id)
                 .unwrap()
                 .clone(),
         })
@@ -1422,8 +1448,8 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
     assert!(s.inventory_known);
     assert_eq!(counts(&s, "readme").0, 3);
     assert_eq!(counts(&s, "no-env").0, 2);
-    let (force, plan) = store.start_scan(s.id).await.unwrap();
-    assert!(!force);
+    let plan = started(store, s.id).await;
+    assert!(!plan.force);
     assert_eq!(plan.checks.len(), 2);
     assert_eq!(plan.targets.len(), 3);
     let blank = ObservedHead {
@@ -1442,7 +1468,7 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
         let k = plan
             .targets
             .iter()
-            .position(|t| t.repo.external_id == id)
+            .position(|t| t.external_id == id)
             .unwrap() as u32;
         todos.iter().find(|t| t.target == k).cloned()
     };
@@ -1463,15 +1489,15 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
         .map(|t| {
             let target = &plan.targets[t.target as usize];
             TargetResult {
-                external_id: target.repo.external_id.clone(),
+                external_id: target.external_id.clone(),
                 observed: t.revision.clone(),
-                evaluated: Evaluated {
-                    revision: Some(t.revision.clone()),
+                evaluated: Evaluated::Tree {
+                    revision: t.revision.clone(),
                     verdicts: t
                         .rules
                         .iter()
                         .map(|&r| {
-                            let o = if target.repo.external_id == "blank" && r == readme {
+                            let o = if target.external_id == "blank" && r == readme {
                                 Outcome::Fail
                             } else {
                                 Outcome::Pass
@@ -1537,7 +1563,7 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
         .request_scan(&c, &RequestScan::default())
         .await
         .unwrap();
-    let (_, plan2) = store.start_scan(again.id).await.unwrap();
+    let plan2 = started(store, again.id).await;
     let todos = store
         .plan_scan(&PlanScan {
             scan: again.id,
@@ -1578,8 +1604,8 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
         )
         .await
         .unwrap();
-    let (force, plan3) = store.start_scan(forced.id).await.unwrap();
-    assert!(force);
+    let plan3 = started(store, forced.id).await;
+    assert!(plan3.force);
     let checks: Vec<_> = plan3.checks.iter().map(|k| k.version).collect();
     let todos = store
         .plan_scan(&PlanScan {
@@ -1593,20 +1619,32 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
     assert_eq!(todos.len(), 2);
     let api = todos
         .iter()
-        .find(|t| plan3.targets[t.target as usize].repo.external_id == "api")
+        .find(|t| plan3.targets[t.target as usize].external_id == "api")
         .unwrap();
     store
         .record_scan(&RecordScan {
             scan: forced.id,
             checks,
-            results: vec![TargetResult {
-                external_id: "api".into(),
-                observed: api.revision.clone(),
-                evaluated: Evaluated {
-                    revision: Some("b".repeat(40)),
-                    verdicts: vec![(0, verdict(Outcome::Pass))],
+            results: vec![
+                TargetResult {
+                    external_id: "api".into(),
+                    observed: api.revision.clone(),
+                    evaluated: Evaluated::Tree {
+                        revision: "b".repeat(40),
+                        verdicts: vec![(0, verdict(Outcome::Pass))],
+                    },
                 },
-            }],
+                TargetResult {
+                    // Its fetch refused: said once, for every check it had left.
+                    external_id: "blank".into(),
+                    observed: "empty".into(),
+                    evaluated: Evaluated::Unfetched(Verdict {
+                        outcome: Outcome::Unread,
+                        reason: Some("403 refused".into()),
+                        path: None,
+                    }),
+                },
+            ],
         })
         .await
         .unwrap();
@@ -1619,6 +1657,13 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
         "superseded, and blank and locked: {r:?}"
     );
     assert!(r.findings.iter().any(|f| f.outcome == Outcome::Superseded));
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.full_name == "org/blank" && f.outcome == Outcome::Unread),
+        "{:?}",
+        r.findings
+    );
 
     // A rule whose selector the connection cannot answer: counted, not refused.
     let ado = connection_of(store, "q-scan-ado", ForgeKind::Azuredevops).await;
@@ -1656,7 +1701,7 @@ async fn scan_reading(store: &Store, c: &Connection, rule: &str, h: ObservedHead
         )
         .await
         .unwrap();
-    let (_, plan) = store.start_scan(s.id).await.unwrap();
+    let plan = started(store, s.id).await;
     let checks: Vec<_> = plan.checks.iter().map(|k| k.version).collect();
     let todos = store
         .plan_scan(&PlanScan {
@@ -1670,10 +1715,10 @@ async fn scan_reading(store: &Store, c: &Connection, rule: &str, h: ObservedHead
     let results = todos
         .iter()
         .map(|t| TargetResult {
-            external_id: plan.targets[t.target as usize].repo.external_id.clone(),
+            external_id: plan.targets[t.target as usize].external_id.clone(),
             observed: t.revision.clone(),
-            evaluated: Evaluated {
-                revision: Some(t.revision.clone()),
+            evaluated: Evaluated::Tree {
+                revision: t.revision.clone(),
                 verdicts: t
                     .rules
                     .iter()

@@ -196,7 +196,10 @@ pub async fn read_head(
         .next()
         .ok_or_else(|| ForgeError::protocol("worker", "heads() answered for no repository"))?;
     let [Listed { snapshot }] = listed;
-    let branch = snapshot.default_branch.as_deref().unwrap_or("(none recorded)");
+    let branch = snapshot
+        .default_branch
+        .as_deref()
+        .unwrap_or("(none recorded)");
     let (head, unread, unread_kind) = match answer {
         Ok(Head::At(sha)) => (Some(sha), None, UnreadKind::default()),
         Ok(Head::Empty) => (None, None, UnreadKind::default()),
@@ -228,7 +231,7 @@ pub async fn read_head(
         external_id: snapshot.external_id,
         branch: snapshot.default_branch,
         head,
-        unread,
+        unread: unread.map(repoplane_proto::scan::evidence),
         unread_kind,
         read_at: Some(chrono::Utc::now()),
     })
@@ -245,19 +248,15 @@ pub async fn evaluate(
     observed: &str,
     checks: &[(u16, ScanCheck)],
 ) -> Result<Evaluated, ForgeError> {
-    let all = |outcome: Outcome, why: String| Evaluated {
-        revision: None,
-        verdicts: checks
-            .iter()
-            .map(|(i, _)| {
-                let v = Verdict {
-                    outcome,
-                    reason: Some(why.clone()),
-                    path: None,
-                };
-                (*i, v)
-            })
-            .collect(),
+    let all = |outcome: Outcome, why: String| {
+        Evaluated::Unfetched(
+            Verdict {
+                outcome,
+                reason: Some(why),
+                path: None,
+            }
+            .bounded(),
+        )
     };
     let branch = repo.default_branch.clone().unwrap_or_default();
     let (revision, entries) = if observed == EMPTY {
@@ -301,10 +300,7 @@ pub async fn evaluate(
             (*i, v)
         })
         .collect();
-    Ok(Evaluated {
-        revision: Some(revision),
-        verdicts,
-    })
+    Ok(Evaluated::Tree { revision, verdicts })
 }
 
 #[cfg(test)]
@@ -454,25 +450,33 @@ mod tests {
             (1, exists("CODEOWNERS", 1)),
             (2, exists("README.md", 99)),
         ];
-        let e = evaluate(&fake, listed("1", "a").snapshot, &"b".repeat(40), &checks)
-            .await
-            .unwrap();
-        assert_eq!(e.revision.as_deref(), Some("b".repeat(40).as_str()));
-        let outcomes: Vec<_> = e.verdicts.iter().map(|(i, v)| (*i, v.outcome)).collect();
+        let tree = |e: Evaluated| match e {
+            Evaluated::Tree { revision, verdicts } => (revision, verdicts),
+            Evaluated::Unfetched(v) => panic!("unfetched: {v:?}"),
+        };
+        let (revision, verdicts) = tree(
+            evaluate(&fake, listed("1", "a").snapshot, &"b".repeat(40), &checks)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(revision, "b".repeat(40));
+        let outcomes: Vec<_> = verdicts.iter().map(|(i, v)| (*i, v.outcome)).collect();
         assert_eq!(
             outcomes,
             [(0, Outcome::Pass), (1, Outcome::Fail), (2, Outcome::Error)]
         );
         assert_eq!(
-            e.verdicts[2].1.reason.as_deref(),
+            verdicts[2].1.reason.as_deref(),
             Some(reason::EVALUATOR_UNSUPPORTED)
         );
 
-        let e = evaluate(&fake, listed("2", "b").snapshot, EMPTY, &checks[..1])
-            .await
-            .unwrap();
-        assert_eq!(e.revision.as_deref(), Some(EMPTY));
-        assert_eq!(e.verdicts[0].1.outcome, Outcome::Fail);
+        let (revision, verdicts) = tree(
+            evaluate(&fake, listed("2", "b").snapshot, EMPTY, &checks[..1])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(revision, EMPTY);
+        assert_eq!(verdicts[0].1.outcome, Outcome::Fail);
         assert!(
             !fake.asked().contains(&"tree 2".to_string()),
             "{:?}",
@@ -487,8 +491,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(e.revision, None);
-        assert_eq!(e.verdicts[0].1.outcome, Outcome::Unread);
+        assert!(
+            matches!(e, Evaluated::Unfetched(ref v) if v.outcome == Outcome::Unread),
+            "{e:?}"
+        );
     }
 
     /// A repository the forge refuses every read of (disabled) is unread too: never an
