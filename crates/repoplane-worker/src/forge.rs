@@ -208,6 +208,12 @@ pub async fn read_head(
             );
             (None, Some(why), UnreadKind::MissingBranch)
         }
+        Ok(Head::Moved { head }) => {
+            let why = format!(
+                "the default branch is now {head}, not {branch}; the next reconcile records it"
+            );
+            (None, Some(why), UnreadKind::MissingBranch)
+        }
         Ok(Head::Gone) => {
             let why = "the forge has no such repository, or the token cannot see it".to_string();
             (None, Some(why), UnreadKind::Gone)

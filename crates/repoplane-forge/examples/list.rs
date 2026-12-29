@@ -52,6 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     head.as_deref().unwrap_or("?")
                 )
             }
+            Ok(repoplane_forge::Head::Moved { head }) => format!("— (HEAD moved to {head})"),
             Ok(repoplane_forge::Head::Gone) => "— (no such repository)".into(),
             Err(e) => format!("unread: {e}"),
         };

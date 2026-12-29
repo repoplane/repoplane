@@ -1915,8 +1915,9 @@ async fn until_listed(
 
 /// A HEAD describes a branch. When the default branch changes, the recorded HEAD described the
 /// old one: the next reconcile clears it, and the next head refresh reads the new branch's. A
-/// refresh that finds the recorded branch gone (changed since the last reconcile) leaves the
-/// repository unread and keeps its HEAD, never recording "no HEAD" as for an empty one.
+/// refresh that finds the default branch changed since the last reconcile (the recorded one
+/// still there, or gone) leaves the repository unread and keeps its HEAD, never recording the
+/// old branch's commit, nor "no HEAD" as for an empty one.
 async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
     let sha = s
         .side
@@ -1983,6 +1984,25 @@ async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
         )
         .await?;
     until_listed(s, &name, |r| r.default_branch.as_deref() == Some("main")).await?;
+    // The recorded branch is still there, at another commit than main's: its commit is not the
+    // HEAD, and a refresh says the default branch moved.
+    let h = s.stack.refresh_only(&s.connection, "compliant").await?;
+    let why = h
+        .unread_repositories
+        .iter()
+        .find(|u| u.full_name == name)
+        .map(|u| u.reason.clone());
+    anyhow::ensure!(
+        h.unread == 1
+            && h.observed == 0
+            && why
+                .as_deref()
+                .is_some_and(|w| w.contains("the default branch is now main")),
+        "a refresh after the default branch moved back to main: observed {}, unread {}, why \
+         {why:?}",
+        h.observed,
+        h.unread
+    );
     env.forge.delete_branch("compliant", "e2e-default").await?;
     let h = s.stack.refresh_only(&s.connection, "compliant").await?;
     let why = h

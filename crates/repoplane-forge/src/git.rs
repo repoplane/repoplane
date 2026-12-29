@@ -78,6 +78,9 @@ pub enum Head {
     /// The repository has refs, but not the default branch the inventory recorded: renamed or
     /// changed since the last reconcile. `head` is the branch `HEAD` names now, if it says.
     MissingBranch { head: Option<String> },
+    /// The branch the inventory recorded is still there, but `HEAD` names another: the default
+    /// branch changed since the last reconcile. The old branch's commit is not the HEAD.
+    Moved { head: String },
     /// No such repository: deleted since the listing, or one the token cannot see (GitHub
     /// answers a private repository it hides with a 404).
     Gone,
@@ -256,33 +259,34 @@ pub async fn ls_remote(
 
 /// What `ls-remote --symref … HEAD <refname>` printed: `<sha>\t<refname>` when the branch is
 /// there; `ref: refs/heads/<b>\tHEAD` and `<sha>\tHEAD` when the repository has a `HEAD`;
-/// nothing at all for an empty one.
+/// nothing at all for an empty one. Read whole before deciding: the branch's commit is the
+/// HEAD only while `HEAD` names that branch, or names none (a server that does not say).
 fn read(forge: &'static str, stdout: &str, refname: &str) -> Result<Head, ForgeError> {
     let mut any = false;
     let mut head = None;
+    let mut tip = None;
     for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
         any = true;
         let Some((left, name)) = line.split_once('\t') else {
             continue;
         };
         if name == refname && !left.starts_with("ref: ") {
-            return crate::commit_id(forge, left).map(Head::At);
+            tip = Some(left);
         }
         if name == "HEAD"
             && let Some(target) = left.strip_prefix("ref: ")
         {
-            head = Some(
-                target
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(target)
-                    .to_string(),
-            );
+            head = Some(target);
         }
     }
-    Ok(if any {
-        Head::MissingBranch { head }
-    } else {
-        Head::Empty
+    let branch = |r: &str| r.strip_prefix("refs/heads/").unwrap_or(r).to_string();
+    Ok(match (tip, head) {
+        (Some(_), Some(h)) if h != refname => Head::Moved { head: branch(h) },
+        (Some(sha), _) => Head::At(crate::commit_id(forge, sha)?),
+        (None, head) if any => Head::MissingBranch {
+            head: head.map(branch),
+        },
+        (None, _) => Head::Empty,
     })
 }
 
@@ -595,9 +599,36 @@ mod tests {
         assert_eq!(head, Head::Gone);
     }
 
-    /// What `ls-remote --symref` prints, read line by line: the branch's own line decides, a
-    /// symref line is never taken for a commit, and a repository with refs but without the
-    /// branch is a missing branch, `HEAD` named or not.
+    /// The default branch changed while the old one stays, at another commit: the old branch's
+    /// commit is not taken for the HEAD.
+    #[tokio::test]
+    async fn a_default_branch_changed_is_not_read_from_the_old_branch() {
+        let (dir, url, _) = repository();
+        let work = dir.path().join("work");
+        git(&work, &["checkout", "-q", "-b", "trunk"]);
+        std::fs::write(work.join("NEW.md"), "new\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "second"]);
+        let bare = dir.path().join("bare.git");
+        git(&work, &["push", "-q", bare.to_str().unwrap(), "trunk"]);
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        let head = ls_remote("t", &at(&url, "main"), None).await.unwrap();
+        assert_eq!(
+            head,
+            Head::Moved {
+                head: "trunk".into()
+            }
+        );
+        assert!(matches!(
+            ls_remote("t", &at(&url, "trunk"), None).await.unwrap(),
+            Head::At(_)
+        ));
+    }
+
+    /// What `ls-remote --symref` prints, read whole: the branch's own line is its commit while
+    /// `HEAD` is on it, a symref line is never taken for a commit, a branch `HEAD` has left is
+    /// moved, and a repository with refs but without the branch is a missing branch, `HEAD`
+    /// named or not.
     #[test]
     fn reads_what_ls_remote_prints() {
         let sha = "4ced016a9a7580b80dce7c69802f1b6aae9a0b83";
@@ -617,6 +648,20 @@ mod tests {
         assert_eq!(
             r(&format!("{sha}\tHEAD\n")),
             Head::MissingBranch { head: None }
+        );
+        assert_eq!(
+            r(&format!(
+                "ref: refs/heads/trunk\tHEAD\n{sha}\tHEAD\n{sha}\trefs/heads/main\n"
+            )),
+            Head::Moved {
+                head: "trunk".into()
+            },
+            "the recorded branch is still there, HEAD is not on it"
+        );
+        assert_eq!(
+            r(&format!("{sha}\tHEAD\n{sha}\trefs/heads/main\n")),
+            Head::At(sha.into()),
+            "a server that does not say where HEAD points"
         );
         assert_eq!(r(""), Head::Empty);
         assert_eq!(r("\n"), Head::Empty);
