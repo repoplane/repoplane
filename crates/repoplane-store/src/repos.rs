@@ -128,8 +128,10 @@ impl Store {
             None => None,
         };
         // A repository's verdict on the rule: the outcome of the latest succeeded scan that
-        // selected it, under any version of the rule; a pass or a fail is stale when the rule
-        // has a newer version, or the repository's HEAD has been seen at another revision.
+        // selected it, under any version of the rule. A pass or a fail is stale when the rule
+        // has a newer version, or when it is not on the HEAD the inventory holds now: a scan
+        // records the HEADs it reads, so only a newer read (another commit, an empty
+        // repository) or none (the default branch changed) differs from what it checked.
         let rows: Vec<RepoRow> = sqlx::query_as(&format!(
             "select * from (
              select id, connection_id, external_id, full_name, name, default_branch, archived,
@@ -139,7 +141,8 @@ impl Store {
                          when k.outcome is null or k.outcome = 'unchecked' then 'unchecked'
                          when k.outcome in ('pass', 'fail')
                               and (k.rule_version_id <> $11::uuid
-                                   or (head_sha is not null and head_sha is distinct from k.revision))
+                                   or head_observed_at is null
+                                   or coalesce(head_sha, 'empty') <> k.revision)
                               then 'stale'
                          when k.outcome in ('pass', 'fail', 'error') then k.outcome
                          else 'unread' end as verdict,

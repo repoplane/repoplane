@@ -310,9 +310,12 @@ Where the first slice differs from the text above, and why:
   only the selector or the description reuses them, as the digest intends.
 - **The table** has STATUS and RUN columns, as every run's table does.
 - **Evidence for a glob** is the first path that matched: a path the tree holds, never content.
-- **`stale`** compares with a HEAD only when one is recorded; a superseded target reads
-  `unread` in `repo list`, as every target this scan could not check does.
-- **Not yet:** a scan does not record the HEADs it observes through the refresh path; a fetch
+- **A scan records the HEADs it reads**, under the head refresh's guards (still the default
+  branch, not older than the HEAD held). A pass or a fail is `stale` when the rule has a newer
+  version or the inventory's HEAD is not the revision it checked: a newer commit, a repository
+  seen empty since, or none (its default branch changed). A superseded target reads `unread`
+  in `repo list`, as every target the scan could not check does.
+- **Not yet:** a fetch
   has a timeout (120 s, then `error: fetch_timeout`) but no byte budget, since a file check reads
   no blob; and `start_scan` returns every target at once, so a scan has the head refresh's limit
   of about 6,600 targets until slices read their own.

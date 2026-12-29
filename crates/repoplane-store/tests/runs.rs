@@ -48,6 +48,7 @@ async fn runs() {
     rules_apply_by_name_and_version_what_changes(&store).await;
     a_rule_batch_is_all_or_nothing(&store).await;
     a_scan_evaluates_once_per_revision(&store).await;
+    a_verdict_is_on_the_newest_head(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -1641,4 +1642,125 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
 
     store.delete_rule("readme").await.unwrap();
     store.delete_rule("no-env").await.unwrap();
+}
+
+/// One scan of `rule` over `c`, reading `head`, every check it evaluates passing.
+async fn scan_reading(store: &Store, c: &Connection, rule: &str, h: ObservedHead) {
+    let s = store
+        .request_scan(
+            c,
+            &RequestScan {
+                rules: vec![rule.into()],
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, plan) = store.start_scan(s.id).await.unwrap();
+    let checks: Vec<_> = plan.checks.iter().map(|k| k.version).collect();
+    let todos = store
+        .plan_scan(&PlanScan {
+            scan: s.id,
+            force: false,
+            checks: checks.clone(),
+            targets: observed(&plan, std::slice::from_ref(&h)),
+        })
+        .await
+        .unwrap();
+    let results = todos
+        .iter()
+        .map(|t| TargetResult {
+            external_id: plan.targets[t.target as usize].repo.external_id.clone(),
+            observed: t.revision.clone(),
+            evaluated: Evaluated {
+                revision: Some(t.revision.clone()),
+                verdicts: t
+                    .rules
+                    .iter()
+                    .map(|&r| (r, verdict(Outcome::Pass)))
+                    .collect(),
+            },
+        })
+        .collect();
+    store
+        .record_scan(&RecordScan {
+            scan: s.id,
+            checks,
+            results,
+        })
+        .await
+        .unwrap();
+    store.finish_scan(s.id).await.unwrap();
+}
+
+/// A verdict is on the HEAD the inventory holds: a scan records the HEADs it reads, as a
+/// refresh does, so a scan newer than the last refresh is not stale, a newer refresh makes it
+/// stale, an older read (a late refresh, a slow scan) replaces nothing, and a repository seen
+/// empty since, or whose default branch changed, has a stale verdict.
+async fn a_verdict_is_on_the_newest_head(store: &Store) {
+    let c = connection_of(store, "q-fresh", ForgeKind::Forgejo).await;
+    reconcile(store, &c, &[repo("r", "main", &[])]).await;
+    store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(
+                r#"{"name": "fresh", "check": {"file": "exists", "path": "README.md"}}"#,
+            )],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    let now = async || verdicts(store, &c, "fresh").await[0].1;
+    let read = async |h: ObservedHead| {
+        let (id, _) = refresh(store, &c, Selector::default()).await;
+        store.record_heads(id, &[h]).await.unwrap();
+    };
+
+    read(head_at("r", "main", 'a', 10)).await; // a sync records A
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'b', 20)).await; // a push, then a check
+    assert_eq!(
+        now().await,
+        CheckVerdict::Pass,
+        "the scan is newer than the sync"
+    );
+    read(head_at("r", "main", 'c', 30)).await;
+    assert_eq!(
+        now().await,
+        CheckVerdict::Stale,
+        "a sync newer than the scan"
+    );
+
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'd', 40)).await;
+    read(head_at("r", "main", 'c', 35)).await; // a refresh that read before the scan
+    assert_eq!(
+        now().await,
+        CheckVerdict::Pass,
+        "a late refresh replaces nothing"
+    );
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'e', 38)).await; // a slow scan
+    assert_eq!(heads_of(store, &c).await[0].1, Some("d".repeat(40)));
+    assert_eq!(
+        now().await,
+        CheckVerdict::Stale,
+        "a scan older than the HEAD held"
+    );
+
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'f', 50)).await;
+    assert_eq!(now().await, CheckVerdict::Pass);
+    read(ObservedHead {
+        head: None,
+        ..head_at("r", "main", '0', 60)
+    })
+    .await;
+    assert_eq!(now().await, CheckVerdict::Stale, "seen empty since");
+
+    scan_reading(store, &c, "fresh", head_at("r", "main", '9', 70)).await;
+    assert_eq!(now().await, CheckVerdict::Pass);
+    reconcile(store, &c, &[repo("r", "trunk", &[])]).await;
+    assert_eq!(
+        now().await,
+        CheckVerdict::Stale,
+        "the default branch changed"
+    );
+
+    store.delete_rule("fresh").await.unwrap();
 }

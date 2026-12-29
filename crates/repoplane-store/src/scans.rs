@@ -17,6 +17,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::repos::{SelectorArgs, selector_condition, unselected_reason};
+use crate::runs::{LOCK_HEADS, Target, write_head};
 use crate::{Result, Store, StoreError, parse_status};
 
 #[derive(sqlx::FromRow)]
@@ -363,12 +364,30 @@ impl Store {
             .repository_ids(p.scan, p.targets.iter().map(|t| t.external_id.clone()))
             .await?;
         let mut tx = self.pool.begin().await?;
-        let mut repos = Vec::new();
+        let repos: Vec<Uuid> = p
+            .targets
+            .iter()
+            .filter_map(|t| ids.get(&t.external_id).copied())
+            .collect();
+        // The HEADs read are the repositories' too, recorded as a head refresh records them:
+        // a verdict is then on the HEAD the inventory holds, unless a newer read has since
+        // replaced it.
+        let heads: HashMap<Uuid, Target> = sqlx::query_as::<_, Target>(LOCK_HEADS)
+            .bind(&repos)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
         for t in &p.targets {
             let Some(repo) = ids.get(&t.external_id) else {
                 continue;
             };
-            repos.push(*repo);
+            if let Some(kept) = heads.get(repo)
+                && kept.takes(&t.head)
+            {
+                write_head(&mut tx, *repo, &t.head).await?;
+            }
             let (obs, revision, outcome) = observation(&t.head);
             // Every rule of the scan this repository is a target of: the observation is the
             // repository's, whichever rule it is for.
