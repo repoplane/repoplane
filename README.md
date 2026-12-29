@@ -23,20 +23,8 @@ CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   U
 lab          forgejo   complete   6            0         3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 
 $ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR
-Sync        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
-Connection  lab
-Forge       forgejo
-Status      succeeded
-Selector    --topic node
-Reconcile   rec_06G9N0C3D4E5F6G7H8J9K0M1NP succeeded
-Refresh     hrf_06G9N0E5F6G7H8J9K0M1NPQRST succeeded
-
-Discovered     6
-Recorded       0
-Inaccessible   0
-Targeted       3
-Observed       3
-Changed        0
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            0         3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 
 $ repoplane sync lab --no-heads
 repoplane: started rec_06G9N0F6G7H8J9K0M1NPQRSTVW (lab)
@@ -77,8 +65,9 @@ Every command takes `--context`, `--api-url` and `-o table|json`. A selector is 
 **`sync`** brings the inventory and the HEADs up to date, and waits for it (`--async` prints
 each run's id and returns). Without a connection it syncs every one, one run per connection,
 under one `--timeout`. It prints a row per connection, its coverage and its run, whether one
-connection or many; `run show <id>` gives a run in full, and each `started` line on stderr names
-the connection.
+connection or many, as `run show` and `run wait` do; each `started` line on stderr names the
+connection, and each repository a refresh could not read is named there with the forge's reason.
+With `-o json`, the items give each run in full: its children, the selector, every count.
 
 - **`sync lab`** reconciles, then reads the HEAD of every repository the reconcile left active,
   as one run (`syn_…`). The reconcile records *what exists*: *Discovered* is what the forge
@@ -136,8 +125,8 @@ reason, and leave the answer `partial`
 on stderr before it waits (stdout keeps the result, so `-o json` stays one document), so a wait
 cut short by `--timeout` (exit 3; the run goes on) or by a lost terminal is picked up again with
 `repoplane run wait <id>`. `run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`)
-or sync (`syn_…`) as it is now, in full: its children, its counts, what it could not read; with
-`-o json`, the report its command prints. `run wait` exits 0 when the run succeeded and 1 when
+or sync (`syn_…`) as it is now, as the command that started it shows it: its row, and with
+`-o json` its report. `run wait` exits 0 when the run succeeded and 1 when
 it failed; with `--require-complete`, as the command that started it would have. A command given
 `--require-complete` names the `run wait … --require-complete` that picks it up.
 

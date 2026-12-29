@@ -505,6 +505,14 @@ impl Covered for HeadRefresh {
                 "{}: {} of {} HEADs unread",
                 c.name, r.unread, r.targeted
             ));
+            // Named, with the forge's reason, as far as the API lists them.
+            for u in &r.unread_repositories {
+                warnings.push(format!("{}: unread {}: {}", c.name, u.full_name, u.reason));
+            }
+            let more = r.unread - r.unread_repositories.len() as i64;
+            if more > 0 {
+                warnings.push(format!("{}: unread … and {more} more", c.name));
+            }
         }
         if unobserved > 0 {
             warnings.push(format!(
@@ -747,6 +755,28 @@ mod tests {
                 .iter()
                 .any(|w| w.as_str().unwrap().contains("2 of 5 HEADs unread"))
         );
+    }
+
+    /// The repositories a refresh could not read are named on stderr, with the forge's reason,
+    /// as far as the API lists them; one that read everything says nothing of them.
+    #[test]
+    fn unread_repositories_are_named() {
+        let gh = conn("gh", ForgeKind::Github);
+        let mut r = run(&gh, RunStatus::Succeeded, 3, 2);
+        r.unread_repositories = vec![repoplane_proto::api::UnreadRepository {
+            full_name: "acme/secret".into(),
+            reason: "git ls-remote: 403".into(),
+        }];
+        let report = report(vec![(gh.clone(), Asked::Run(Box::new(r), true))]);
+        let w = report.warnings.join("\n");
+        assert!(
+            w.contains("gh: unread acme/secret: git ls-remote: 403"),
+            "{w}"
+        );
+        assert!(w.contains("gh: unread … and 1 more"), "{w}");
+        let all = run(&gh, RunStatus::Succeeded, 3, 0);
+        let report = super::report(vec![(gh, Asked::Run(Box::new(all), true))]);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
     #[test]

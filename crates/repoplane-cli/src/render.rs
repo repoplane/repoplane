@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 
-use repoplane_proto::api::{Connection, HeadRefresh, Reconcile, Repository, Sync};
+use repoplane_proto::api::{Connection, Repository};
 
 use crate::coverage::Coverage;
 
@@ -208,214 +208,6 @@ pub fn connection(c: &Connection) -> String {
     out
 }
 
-/// The head of every run's view: what it is, whose, and how it stands.
-///
-/// ```text
-/// Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4
-/// Connection  lab
-/// Forge       forgejo
-/// Status      succeeded
-/// ```
-fn head(
-    kind: &str,
-    id: &str,
-    connection: &str,
-    forge: repoplane_proto::ForgeKind,
-    status: repoplane_proto::api::RunStatus,
-    error: Option<&str>,
-) -> String {
-    let mut out = String::new();
-    for (k, v) in [
-        (kind, id.to_string()),
-        ("Connection", connection.to_string()),
-        ("Forge", forge.to_string()),
-        ("Status", status.as_str().to_string()),
-    ] {
-        out.push_str(&format!("{k:<12}{v}\n"));
-    }
-    if let Some(e) = error {
-        out.push_str(&format!("{:<12}{e}\n", "Error"));
-    }
-    out
-}
-
-/// A run's counts after a blank line, right-aligned; `—` for one not known.
-fn counts(rows: &[(&str, Option<i64>)]) -> String {
-    let w = rows
-        .iter()
-        .map(|(_, v)| v.map_or(1, |v| v.to_string().len()))
-        .max()
-        .unwrap_or(1)
-        .max(3);
-    let mut out = String::from("\n");
-    for (k, v) in rows {
-        let v = v.map_or(ABSENT.to_string(), |v| v.to_string());
-        out.push_str(&format!("{k:<13}{v:>w$}\n"));
-    }
-    out
-}
-
-/// ```text
-/// Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4
-/// Connection  lab
-/// Forge       forgejo
-/// Status      succeeded
-///
-/// Discovered     6
-/// Recorded       6
-/// Inaccessible   0
-/// ```
-pub fn reconcile(r: &Reconcile) -> String {
-    let id = r.id.to_string();
-    let mut out = head(
-        "Reconcile",
-        &id,
-        &r.connection_name,
-        r.forge,
-        r.status,
-        r.error.as_deref(),
-    );
-    out.push_str(&counts(&[
-        ("Discovered", Some(r.discovered)),
-        ("Recorded", Some(r.recorded)),
-        ("Inaccessible", Some(r.inaccessible)),
-    ]));
-    out
-}
-
-/// ```text
-/// Refresh     hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS
-/// Connection  lab
-/// Forge       forgejo
-/// Status      succeeded
-///
-/// Targeted      17
-/// Observed      17
-/// Changed        3
-/// ```
-pub fn head_refresh(r: &HeadRefresh) -> String {
-    let id = r.id.to_string();
-    let mut out = head(
-        "Refresh",
-        &id,
-        &r.connection_name,
-        r.forge,
-        r.status,
-        r.error.as_deref(),
-    );
-    let mut n = vec![
-        ("Targeted", Some(r.targeted)),
-        ("Observed", Some(r.observed)),
-        ("Changed", Some(r.changed)),
-    ];
-    if r.unread > 0 {
-        n.push(("Unread", Some(r.unread)));
-    }
-    // Only when there are some, as for unread: a refresh that decided everything looks as before.
-    let unselected = r.unselected.filter(|u| *u > 0);
-    if unselected.is_some() {
-        n.push(("Unselected", unselected));
-    }
-    out.push_str(&counts(&n));
-    out.push_str(&unread_lines(r));
-    if let (Some(u), Some(why)) = (unselected, &r.unselected_reason) {
-        out.push_str(&format!("\nunselected  {u} repositories: {why}\n"));
-    }
-    out
-}
-
-/// The repositories a refresh could not read, each with the forge's reason, after a blank line;
-/// nothing when it read them all.
-fn unread_lines(r: &HeadRefresh) -> String {
-    if r.unread_repositories.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("\n");
-    for u in &r.unread_repositories {
-        out.push_str(&format!("unread  {}  {}\n", u.full_name, u.reason));
-    }
-    let more = r.unread - r.unread_repositories.len() as i64;
-    if more > 0 {
-        out.push_str(&format!("unread  … and {more} more\n"));
-    }
-    out
-}
-
-/// A selector as the flags that give it: `--topic node --topic go --archived false`.
-fn selector(s: &repoplane_proto::api::Selector) -> String {
-    let mut parts: Vec<String> = s.topic.iter().map(|t| format!("--topic {t}")).collect();
-    if let Some(n) = &s.name {
-        parts.push(format!("--name {n}"));
-    }
-    if let Some(a) = s.archived {
-        parts.push(format!("--archived {a}"));
-    }
-    parts.join(" ")
-}
-
-/// ```text
-/// Sync        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
-/// Connection  lab
-/// Forge       forgejo
-/// Status      succeeded
-/// Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4 succeeded
-/// Refresh     hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS succeeded
-///
-/// Discovered     6
-/// Recorded       6
-/// Inaccessible   0
-/// Targeted       6
-/// Observed       6
-/// Changed        6
-/// ```
-pub fn sync(r: &Sync) -> String {
-    let id = r.id.to_string();
-    let mut out = head(
-        "Sync",
-        &id,
-        &r.connection_name,
-        r.forge,
-        r.status,
-        r.error.as_deref(),
-    );
-    if !r.selector.is_empty() {
-        out.push_str(&format!("{:<12}{}\n", "Selector", selector(&r.selector)));
-    }
-    out.push_str(&format!(
-        "{:<12}{} {}\n",
-        "Reconcile",
-        r.reconcile.id,
-        r.reconcile.status.as_str()
-    ));
-    match &r.head_refresh {
-        Some(h) => out.push_str(&format!(
-            "{:<12}{} {}\n",
-            "Refresh",
-            h.id,
-            h.status.as_str()
-        )),
-        None => out.push_str(&format!("{:<12}{ABSENT}\n", "Refresh")),
-    }
-    let h = r.head_refresh.as_ref();
-    let mut rows = vec![
-        ("Discovered", Some(r.reconcile.discovered)),
-        ("Recorded", Some(r.reconcile.recorded)),
-        ("Inaccessible", Some(r.reconcile.inaccessible)),
-        ("Targeted", h.map(|h| h.targeted)),
-        ("Observed", h.map(|h| h.observed)),
-        ("Changed", h.map(|h| h.changed)),
-    ];
-    // Only when there is one, as in `head_refresh`: a sync that read everything looks as before.
-    if let Some(h) = h.filter(|h| h.unread > 0) {
-        rows.push(("Unread", Some(h.unread)));
-    }
-    out.push_str(&counts(&rows));
-    if let Some(h) = h {
-        out.push_str(&unread_lines(h));
-    }
-    out
-}
-
 /// A number, or `—` when it is not known.
 fn count(n: Option<i64>) -> String {
     n.map_or(ABSENT.into(), |n| n.to_string())
@@ -467,8 +259,9 @@ pub fn runs(rows: &[Coverage]) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use repoplane_proto::api::{HeadRefresh, Reconcile, Sync};
     use repoplane_proto::api::{RepositoryStatus, RunStatus};
-    use repoplane_proto::id::{ConnectionId, ReconcileId, RepositoryId};
+    use repoplane_proto::id::{ConnectionId, RepositoryId};
 
     fn repo(name: &str, head: &str, topics: &[&str]) -> Repository {
         Repository {
@@ -519,37 +312,6 @@ mod tests {
              acme-services/billing-api     main     false      22d00302   node service sonar\n\
              acme-services/ledger-worker   main     false      1833865b   node service\n\
              acme-services/node-gateway    main     false      568a26e9   gateway node service\n"
-        );
-    }
-
-    #[test]
-    fn reconcile_matches_the_spec() {
-        let r = Reconcile {
-            id: "rec_06G9N084KXVH9BQD3DW01R4TA4"
-                .parse::<ReconcileId>()
-                .unwrap(),
-            connection_name: "lab".into(),
-            forge: repoplane_proto::ForgeKind::Forgejo,
-            connection_id: ConnectionId::new(),
-            status: RunStatus::Succeeded,
-            discovered: 6,
-            recorded: 6,
-            inaccessible: 0,
-            error: None,
-            requested_at: Utc::now(),
-            started_at: None,
-            finished_at: None,
-        };
-        assert_eq!(
-            reconcile(&r),
-            "Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4\n\
-             Connection  lab\n\
-             Forge       forgejo\n\
-             Status      succeeded\n\
-             \n\
-             Discovered     6\n\
-             Recorded       6\n\
-             Inaccessible   0\n"
         );
     }
 
@@ -722,82 +484,5 @@ mod tests {
                 .connections,
         );
         assert!(out.contains("down         github   failed   —"), "{out}");
-    }
-
-    /// A targeted sync says which repositories it read, as the flags that chose them.
-    #[test]
-    fn a_targeted_sync_matches_the_readme() {
-        let mut r = a_sync();
-        r.id = "syn_06G9N0D4E5F6G7H8J9K0M1NPQR".parse().unwrap();
-        r.selector.topic = vec!["node".into()];
-        r.reconcile.id = "rec_06G9N0C3D4E5F6G7H8J9K0M1NP".parse().unwrap();
-        r.reconcile.recorded = 0;
-        let h = r.head_refresh.as_mut().unwrap();
-        h.id = "hrf_06G9N0E5F6G7H8J9K0M1NPQRST".parse().unwrap();
-        (h.targeted, h.observed, h.changed) = (3, 3, 0);
-        let out = sync(&r);
-        assert!(out.contains("Selector    --topic node\n"), "{out}");
-        assert!(readme().contains(&out), "README does not show:\n{out}");
-    }
-
-    /// Unread repositories are counted and named, with the forge's reason, and a refresh with
-    /// none says nothing of them.
-    #[test]
-    fn a_refresh_names_what_it_could_not_read() {
-        let now = chrono::Utc::now();
-        let mut r = HeadRefresh {
-            id: "hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS".parse().unwrap(),
-            connection_id: "con_06G9N0A2QPZ3M4X5Y6T7V8W9RS".parse().unwrap(),
-            connection_name: "lab".into(),
-            forge: repoplane_proto::ForgeKind::Github,
-            status: RunStatus::Succeeded,
-            targeted: 3,
-            observed: 2,
-            changed: 0,
-            unread: 0,
-            unread_repositories: Vec::new(),
-            unselected: Some(0),
-            unselected_reason: None,
-            inventory_known: Some(true),
-            error: None,
-            requested_at: now,
-            started_at: None,
-            finished_at: None,
-        };
-        assert!(!head_refresh(&r).contains("Unread"));
-        r.unread = 2;
-        r.unread_repositories = vec![repoplane_proto::api::UnreadRepository {
-            full_name: "acme/secret".into(),
-            reason: "git ls-remote: 403".into(),
-        }];
-        let out = head_refresh(&r);
-        assert!(out.contains("Unread"), "{out}");
-        assert!(
-            out.contains("unread  acme/secret  git ls-remote: 403"),
-            "{out}"
-        );
-        assert!(out.contains("… and 1 more"), "{out}");
-    }
-
-    /// `sync --heads` says what its head refresh could not read, as `refresh-heads` does, and
-    /// stays as the README shows it when everything was read.
-    #[test]
-    fn a_sync_names_what_it_could_not_read() {
-        let mut r = a_sync();
-        assert!(!sync(&r).contains("nread"), "{}", sync(&r));
-        let h = r.head_refresh.as_mut().unwrap();
-        h.observed = 5;
-        h.unread = 1;
-        h.unread_repositories = vec![repoplane_proto::api::UnreadRepository {
-            full_name: "acme/secret".into(),
-            reason: "git ls-remote: 403".into(),
-        }];
-        let out = sync(&r);
-        assert!(out.contains("Unread"), "{out}");
-        assert!(
-            out.contains("unread  acme/secret  git ls-remote: 403"),
-            "{out}"
-        );
-        assert!(!out.contains("more"), "{out}");
     }
 }

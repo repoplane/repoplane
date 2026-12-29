@@ -239,7 +239,7 @@ enum RunCmd {
     /// Wait for a run to finish, then show it. Exits 0 if it succeeded, 1 if it failed, and 3 if
     /// it is still going when --timeout runs out; the run goes on either way. Waiting never
     /// starts a run, so a command that timed out is picked up again here, by the id it printed.
-    /// A head refresh or a sync is shown in full, with its coverage under -o json.
+    /// The run is shown as the command that started it shows it.
     Wait {
         id: String,
         /// The most the command spends waiting; the run goes on after it.
@@ -543,8 +543,9 @@ fn started(id: &str, connection: &str) {
     eprintln!("repoplane: started {id} ({connection})");
 }
 
-/// Shows the run `id` names, whatever its kind, in full, and with -o json its report; with
-/// `wait`, once it ends or the wait is up. Exits as the command that started it would have.
+/// Shows the run `id` names, whatever its kind, as the command that started it does: its row,
+/// and with -o json its report; with `wait`, once it ends or the wait is up. Exits as that
+/// command would have.
 async fn show_run(
     api: &Client,
     out: Output,
@@ -556,33 +557,15 @@ async fn show_run(
     match RunKind::of(id)? {
         RunKind::Reconcile => {
             let ask = |w| api.reconcile_status(id, w);
-            show(
-                out,
-                resume,
-                id,
-                wait,
-                require_complete,
-                ask,
-                render::reconcile,
-            )
-            .await
+            show(out, resume, id, wait, require_complete, ask).await
         }
         RunKind::HeadRefresh => {
             let ask = |w| api.head_refresh_status(id, w);
-            show(
-                out,
-                resume,
-                id,
-                wait,
-                require_complete,
-                ask,
-                render::head_refresh,
-            )
-            .await
+            show(out, resume, id, wait, require_complete, ask).await
         }
         RunKind::Sync => {
             let ask = |w| api.sync_status(id, w);
-            show(out, resume, id, wait, require_complete, ask, render::sync).await
+            show(out, resume, id, wait, require_complete, ask).await
         }
     }
 }
@@ -595,7 +578,6 @@ async fn show<R, F, Fut>(
     wait: Option<Deadline>,
     require_complete: bool,
     ask: F,
-    render: fn(&R) -> String,
 ) -> anyhow::Result<ExitCode>
 where
     R: Covered + serde::Serialize,
@@ -631,11 +613,7 @@ where
         None => Asked::Run(Box::new(r), waited),
         Some(e) => Asked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id)),
     };
-    let report = coverage::report(vec![(c, a)]);
-    warn(&report.warnings);
-    let full = report.items.first().map(render).unwrap_or_default();
-    print(out, full, &report)?;
-    Ok(exit(report.exit(waited, require_complete)))
+    report_runs(out, vec![(c, a)], waited, require_complete)
 }
 
 /// The run's state now, or, given a deadline, once it ends or the deadline passes. A first
