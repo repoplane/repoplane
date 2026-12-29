@@ -36,17 +36,17 @@ individual objects, applied in batches from YAML so they can live in a repositor
 reviewed:
 
 ```yaml
-- id: codeowners
+- name: codeowners
   description: Every service names its owners.
   select: { topic: service, archived: false }
   check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS, docs/CODEOWNERS] }
 
-- id: node-engine-22
+- name: node-engine-22
   description: Starters declare a Node 22 engine (22, 22.x, ^22 or ~22.n).
   select: { name: "*-starter" }
   check: { json: package.json, at: engines.node, matches: '^(\^|~)?22(\.|$)' }
 
-- id: no-dotenv
+- name: no-dotenv
   select: {}
   check: { file: absent, glob: "**/.env" }
 ```
@@ -76,14 +76,18 @@ worker refuses a check whose evaluator version it does not implement (the target
 the evaluator version, which makes earlier results history.
 
 **Applying and deleting.** `rule apply -f` creates or updates the rules in the file and leaves
-the others alone; `--prune` (opt in) deletes the rules the file does not name; `rule delete <id>`
-deletes one. A deleted rule keeps its versions, so the scans that used them still read.
+the others alone; `--prune` (opt in) deletes the rules the file does not name; `rule delete
+<rule>` deletes one. A rule has a `name`, chosen by whoever writes it, and an id (`rul_…`), as a
+connection does; commands take either. A deleted rule keeps its versions, so the scans that used
+them still read; a name deleted and applied again is a new rule. A file is checked by the CLI
+before anything is sent (an unknown key is an error, with its line), and an empty file is
+refused, lest `--prune` delete every rule.
 
 ## Results and scans
 
 ```text
 rules          (id, organization_id, name, current_version, deleted_at)
-rule_versions  (id, rule_id, digest, evaluator_version, check, selector, description, created_at)
+rule_versions  (id, rule_id, digest, evaluator_version, check_spec, selector, description, created_at)
 check_results  (id, rule_version_id, repository_id, revision, verdict pass|fail,
                 reason, path, location, evaluated_at)
                unique (rule_version_id, repository_id, revision)
@@ -214,9 +218,9 @@ rate-limit handling applies unchanged.
 ## API and CLI
 
 ```text
-PUT    /v1/rules                 apply rules (YAML or JSON), ?prune=true; returns what changed
-GET    /v1/rules[/{id}]          rules with their current version
-DELETE /v1/rules/{id}
+PUT    /v1/rules                 { rules: [...], prune }; returns what changed, rule by rule
+GET    /v1/rules[/{rule}]        rules with their current version, by name or id
+DELETE /v1/rules/{rule}
 POST   /v1/scans                 { connection, rules: [ids] | all, force }
 GET    /v1/scans/{id}?wait=      the scan with per-rule counts
 GET    /v1/repositories?rule=…&verdict=pass|fail|error|stale|unchecked|unread

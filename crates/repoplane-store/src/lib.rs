@@ -22,6 +22,7 @@ macro_rules! head_read_at {
 
 mod heads;
 mod repos;
+mod rules;
 mod runs;
 mod syncs;
 
@@ -287,13 +288,7 @@ pub fn connection_spec(id: ConnectionId, c: &CreateConnection) -> Result<Connect
 
 fn validate_connection(c: &CreateConnection) -> Result<()> {
     let bad = |m: String| Err(StoreError::Invalid(m));
-    if c.name.is_empty()
-        || c.name.len() > 63
-        || !c
-            .name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if !repoplane_proto::rule::valid_name(&c.name) {
         return bad(format!(
             "name {:?}: want 1-63 letters, digits, '-', '_' or '.'",
             c.name

@@ -54,6 +54,10 @@ connection list
 connection show <connection>
 sync [<connection>] [selector] [--no-heads] [--async] [--timeout 30m] [--require-complete]
 repo list [<connection>] [selector] [--include-inaccessible] [--wide] [--require-complete]
+rule apply -f <file> [--prune]
+rule list
+rule show <rule>
+rule delete <rule>
 run show <id>
 run wait <id> [--timeout 30m] [--require-complete]
 status
@@ -109,6 +113,23 @@ the API recorded it (`head_observed_at`): a refresh records its reads together, 
 read early in a long refresh is as old as its read. The read time is the worker's clock: a
 worker running ahead shows HEADs younger than they are, down to `0s`. A HEAD recorded before
 workers gave their read time ages from when it was recorded.
+
+**Check rules** say what should be true of each repository's tree. They live in a YAML file,
+reviewed like code, and `rule apply -f rules.yaml` sends them; rules are matched on their names,
+the others are left alone unless `--prune`, and one rule that is not valid applies none:
+
+```yaml
+- name: codeowners
+  description: Every service names its owners.
+  select: { topic: service, archived: false }
+  check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS] }
+- name: no-dotenv
+  check: { file: absent, glob: "**/.env" }
+```
+
+Every change to a rule records an immutable version; a rule applied as it is changes nothing.
+Rules are not evaluated yet: scans and `repoplane check` come next
+([design](docs/design/check-rules.md)).
 
 **Selectors** choose repositories from the inventory, for `repo list` and `sync` (and later for
 check rules): `--topic node`, `--name '*-starter'` (the last path segment, `*` for any

@@ -10,6 +10,7 @@ use repoplane_proto::api::{
 };
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use repoplane_proto::inventory::{ObservedHead, RepoSnapshot, UnreadKind};
+use repoplane_proto::rule::{ApplyRules, Change, RuleSpec};
 use repoplane_store::{RepoFilter, Store, StoreError};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -42,6 +43,8 @@ async fn runs() {
     disabled_repositories_recorded_as_empty_were_never_read(&store).await;
     a_nul_character_is_the_callers_mistake(&store).await;
     a_refresh_remembers_whether_the_inventory_was_known(&store).await;
+    rules_apply_by_name_and_version_what_changes(&store).await;
+    a_rule_batch_is_all_or_nothing(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -1165,4 +1168,153 @@ async fn a_refresh_remembers_whether_the_inventory_was_known(store: &Store) {
     };
     let empty = store.request_head_refresh(&c, &nothing).await.unwrap();
     assert_eq!((empty.targeted, empty.inventory_known), (0, Some(true)));
+}
+
+fn rule(json: &str) -> RuleSpec {
+    serde_json::from_str(json).unwrap()
+}
+fn changes(a: &repoplane_proto::rule::AppliedRules) -> Vec<(String, Change)> {
+    a.items
+        .iter()
+        .map(|i| (i.rule.name.clone(), i.change))
+        .collect()
+}
+
+/// Applying matches rules on their names: a rule as recorded is unchanged and keeps its
+/// version, any other change records a new one, and `--prune` deletes what the batch does not
+/// name. Two spellings of one check share a digest; a selector is not part of it.
+async fn rules_apply_by_name_and_version_what_changes(store: &Store) {
+    let owners = r#"{"name": "codeowners", "check": {"file": "exists", "path": ["CODEOWNERS", ".github/CODEOWNERS"]}}"#;
+    let env = r#"{"name": "no-env", "check": {"file": "absent", "glob": "**/.env"}}"#;
+    let a = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(owners), rule(env)],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        changes(&a),
+        vec![
+            ("codeowners".into(), Change::Created),
+            ("no-env".into(), Change::Created)
+        ]
+    );
+    let first = a.items[0].rule.clone();
+
+    // The same check written another way: unchanged, same version.
+    let reordered = r#"{"name": "codeowners", "check": {"file": "exists", "path": ["./.github/CODEOWNERS", "CODEOWNERS"]}}"#;
+    let a = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(reordered)],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(changes(&a), vec![("codeowners".into(), Change::Unchanged)]);
+    assert_eq!(a.items[0].rule.version, first.version);
+
+    // A selector: a new version with the same digest.
+    let selected = r#"{"name": "codeowners", "select": {"topic": "service"}, "check": {"file": "exists", "path": ["CODEOWNERS", ".github/CODEOWNERS"]}}"#;
+    let a = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(selected)],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    let updated = &a.items[0];
+    assert_eq!(updated.change, Change::Updated);
+    assert_ne!(updated.rule.version, first.version);
+    assert_eq!(updated.rule.digest, first.digest);
+    assert_eq!(updated.rule.id, first.id);
+    assert_eq!(updated.rule.select.topic, vec!["service"]);
+    assert_eq!(updated.rule.digest.len(), 64);
+
+    // Another check: another digest.
+    let file = r#"{"name": "codeowners", "check": {"file": "absent", "path": ["CODEOWNERS", ".github/CODEOWNERS"]}}"#;
+    let a = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(file)],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    assert_ne!(a.items[0].rule.digest, first.digest);
+
+    // Prune: only what the batch names stays.
+    let a = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(env)],
+            prune: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        changes(&a),
+        vec![
+            ("no-env".into(), Change::Unchanged),
+            ("codeowners".into(), Change::Deleted)
+        ]
+    );
+    let names: Vec<_> = store
+        .rules()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, vec!["no-env"]);
+    assert!(matches!(
+        store.rule("codeowners").await,
+        Err(StoreError::NotFound(_))
+    ));
+
+    // A name deleted and written again is a new rule.
+    let a = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(owners)],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a.items[0].change, Change::Created);
+    assert_ne!(a.items[0].rule.id, first.id);
+
+    // Show and delete, by name or id.
+    let by_id = store.rule(&a.items[0].rule.id.to_string()).await.unwrap();
+    assert_eq!(by_id.name, "codeowners");
+    let d = store.delete_rule("codeowners").await.unwrap();
+    assert_eq!(d.change, Change::Deleted);
+    assert!(matches!(
+        store.delete_rule("codeowners").await,
+        Err(StoreError::NotFound(_))
+    ));
+    store.delete_rule("no-env").await.unwrap();
+}
+
+/// One bad rule fails the batch and records nothing; a name given twice is a mistake.
+async fn a_rule_batch_is_all_or_nothing(store: &Store) {
+    let good = r#"{"name": "readme", "check": {"file": "exists", "path": "README.md"}}"#;
+    let bad = r#"{"name": "escape", "check": {"file": "exists", "path": "../etc"}}"#;
+    let e = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(good), rule(bad)],
+            prune: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, StoreError::Invalid(ref m) if m.starts_with("rule escape: ")),
+        "{e}"
+    );
+    let e = store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(good), rule(good)],
+            prune: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("given twice"), "{e}");
+    assert!(store.rules().await.unwrap().is_empty());
 }

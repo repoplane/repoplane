@@ -33,6 +33,8 @@ kinds! {
     Rec => "rec",
     Hrf => "hrf",
     Syn => "syn",
+    Rul => "rul",
+    Rlv => "rlv",
 }
 
 pub type OrgId = Id<Org>;
@@ -41,6 +43,8 @@ pub type RepositoryId = Id<Rep>;
 pub type ReconcileId = Id<Rec>;
 pub type HeadRefreshId = Id<Hrf>;
 pub type SyncId = Id<Syn>;
+pub type RuleId = Id<Rul>;
+pub type RuleVersionId = Id<Rlv>;
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy, PartialOrd, Ord)]
 pub struct Id<K: Kind> {
