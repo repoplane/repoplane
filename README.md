@@ -24,6 +24,8 @@ lab          forgejo   complete   6            0         3          3          0
 
 $ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 Sync        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+Connection  lab
+Forge       forgejo
 Status      succeeded
 Selector    --topic node
 Reconcile   rec_06G9N0C3D4E5F6G7H8J9K0M1NP succeeded
@@ -63,7 +65,7 @@ connection add <forge> --name <name> --org <org> [--base-url <url>] [--queue <qu
 connection list
 connection show <connection>
 sync [<connection>] [selector] [--no-heads] [--async] [--timeout 30m] [--require-complete]
-repo list [--connection <c>] [selector] [--include-inaccessible] [--wide] [--require-complete]
+repo list [<connection>] [selector] [--include-inaccessible] [--wide] [--require-complete]
 run show <id>
 run wait <id> [--timeout 30m] [--require-complete]
 status

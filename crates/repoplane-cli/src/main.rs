@@ -212,9 +212,9 @@ impl From<SelectArgs> for Selector {
 
 #[derive(Subcommand)]
 enum RepoCmd {
-    /// List repositories, across connections unless --connection is given.
+    /// List repositories, across connections unless one is named.
     List {
-        #[arg(long)]
+        /// One connection, by name or id; every connection without it.
         connection: Option<String>,
         #[command(flatten)]
         select: SelectArgs,
@@ -1192,6 +1192,20 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A connection is named the same way everywhere: as the first argument.
+    #[test]
+    fn a_connection_is_named_positionally() {
+        for args in [
+            &["sync", "lab", "--topic", "node"][..],
+            &["repo", "list", "lab", "--topic", "node"],
+            &["connection", "show", "lab"],
+        ] {
+            let argv = std::iter::once(&"repoplane").chain(args);
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        assert!(Cli::try_parse_from(["repoplane", "repo", "list", "--connection", "lab"]).is_err());
     }
 
     #[test]

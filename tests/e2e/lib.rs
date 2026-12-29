@@ -829,7 +829,7 @@ impl Stack {
         connection: &str,
         include_inaccessible: bool,
     ) -> anyhow::Result<Vec<Repository>> {
-        let mut args = vec!["repo", "list", "--connection", connection];
+        let mut args = vec!["repo", "list", connection];
         if include_inaccessible {
             args.push("--include-inaccessible");
         }

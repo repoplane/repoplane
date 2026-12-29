@@ -238,7 +238,7 @@ fn never_reconciled(c: &Connection) -> String {
     )
 }
 
-/// `repo list`: `connections` are those the listing covered (one with --connection, else all).
+/// `repo list`: `connections` are those the listing covered (the one named, else all).
 pub fn list(
     connections: &[Connection],
     items: Vec<Repository>,

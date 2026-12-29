@@ -252,7 +252,7 @@ async fn baseline(s: &Suite) -> anyhow::Result<()> {
     );
     let wide = s
         .stack
-        .cli(&["repo", "list", "--connection", &s.connection, "--wide"])
+        .cli(&["repo", "list", &s.connection, "--wide"])
         .await?;
     let mut lines = wide.lines();
     let at = lines
@@ -382,7 +382,6 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
         .cli_json::<Report<repoplane_proto::api::Repository>>(&[
             "repo",
             "list",
-            "--connection",
             &s.connection,
             "--topic",
             "node",
@@ -437,14 +436,7 @@ async fn table_output(s: &Suite) -> anyhow::Result<()> {
     if !s.side.forge.caps().topics {
         let err = s
             .stack
-            .cli(&[
-                "repo",
-                "list",
-                "--connection",
-                &s.connection,
-                "--topic",
-                "node",
-            ])
+            .cli(&["repo", "list", &s.connection, "--topic", "node"])
             .await
             .expect_err("a topic filter on a forge without topics must be refused");
         anyhow::ensure!(err.to_string().contains("no repository topics"), "{err}");
@@ -455,7 +447,6 @@ async fn table_output(s: &Suite) -> anyhow::Result<()> {
         .cli(&[
             "repo",
             "list",
-            "--connection",
             &s.connection,
             "--topic",
             "node",
@@ -499,7 +490,7 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
     // selected 179 on gh against the 14 the locks name), so what is checked is the declared
     // ones: the others have no expected answer.
     let listed_all = async |select: &[&str]| -> anyhow::Result<BTreeSet<String>> {
-        let mut args = vec!["repo", "list", "--connection", s.connection.as_str()];
+        let mut args = vec!["repo", "list", s.connection.as_str()];
         args.extend(select);
         let repos = s
             .stack
@@ -619,7 +610,6 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
             .cli_json(&[
                 "repo",
                 "list",
-                "--connection",
                 &s.connection,
                 "--topic",
                 a,
@@ -962,14 +952,7 @@ async fn sync_modes(s: &Suite) -> anyhow::Result<()> {
         .name;
     let selected = s
         .stack
-        .cli_json::<Report<Repository>>(&[
-            "repo",
-            "list",
-            "--connection",
-            &s.connection,
-            "--name",
-            &name,
-        ])
+        .cli_json::<Report<Repository>>(&["repo", "list", &s.connection, "--name", &name])
         .await?
         .items
         .into_iter()
@@ -1157,7 +1140,6 @@ async fn recovered_by_id(s: &Suite) -> anyhow::Result<()> {
         .cli_json::<Report<repoplane_proto::api::Repository>>(&[
             "repo",
             "list",
-            "--connection",
             conn,
             "--archived",
             "false",
