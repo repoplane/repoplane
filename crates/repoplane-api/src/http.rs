@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use repoplane_flow::{
     CHECK_PICKUP, CONTROL_QUEUE, CheckConnectionWorkflow, CheckInput, CheckOutcome, ReconcileInput,
@@ -23,6 +23,7 @@ use repoplane_proto::api::{
 };
 use repoplane_proto::id::{ConnectionId, HeadRefreshId, ReconcileId, SyncId};
 use repoplane_proto::inventory::ConnectionSpec;
+use repoplane_proto::rule::{AppliedRules, ApplyRules, Rule, RuleList};
 use repoplane_store::{RepoFilter, Store, StoreError};
 use serde::Deserialize;
 use temporalio_client::errors::WorkflowInteractionError;
@@ -69,7 +70,9 @@ pub fn router(state: AppState) -> Router {
         .route("/head-refreshes/{id}", get(get_head_refresh))
         .route("/connections/{key}/syncs", post(request_sync))
         .route("/syncs/{id}", get(get_sync))
-        .route("/repositories", get(list_repositories));
+        .route("/repositories", get(list_repositories))
+        .route("/rules", put(apply_rules).get(list_rules))
+        .route("/rules/{key}", get(get_rule).delete(delete_rule));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
@@ -267,6 +270,46 @@ async fn list_connections(
     authorized(&s, &h)?;
     Ok(Json(ConnectionList {
         items: s.store.connections().await?,
+    }))
+}
+
+// --- rules -----------------------------------------------------------------------------
+
+/// Creates or updates the rules given, matched on their names; with `prune`, deletes every
+/// other. All or nothing: one rule that is not valid fails the batch, naming it.
+async fn apply_rules(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Json(body): Json<ApplyRules>,
+) -> ApiResult<Json<AppliedRules>> {
+    authorized(&s, &h)?;
+    Ok(Json(s.store.apply_rules(&body).await?))
+}
+
+async fn list_rules(State(s): State<AppState>, h: HeaderMap) -> ApiResult<Json<RuleList>> {
+    authorized(&s, &h)?;
+    Ok(Json(RuleList {
+        items: s.store.rules().await?,
+    }))
+}
+
+async fn get_rule(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Rule>> {
+    authorized(&s, &h)?;
+    Ok(Json(s.store.rule(&key).await?))
+}
+
+async fn delete_rule(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<AppliedRules>> {
+    authorized(&s, &h)?;
+    Ok(Json(AppliedRules {
+        items: vec![s.store.delete_rule(&key).await?],
     }))
 }
 

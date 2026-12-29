@@ -6,6 +6,7 @@ use repoplane_proto::api::{
     Connection, ConnectionList, CreateConnection, ErrorBody, HeadRefresh, Reconcile,
     RepositoryList, Selector, Sync,
 };
+use repoplane_proto::rule::{AppliedRules, ApplyRules, Rule, RuleList};
 use serde::de::DeserializeOwned;
 
 use crate::context::Context;
@@ -134,6 +135,25 @@ impl Client {
                 .get(self.url(&format!("/connections/{}", seg(key)))),
         )
         .await
+    }
+
+    pub async fn apply_rules(&self, apply: &ApplyRules) -> anyhow::Result<AppliedRules> {
+        self.send(self.http.put(self.url("/rules")).json(apply))
+            .await
+    }
+
+    pub async fn rules(&self) -> anyhow::Result<RuleList> {
+        self.send(self.http.get(self.url("/rules"))).await
+    }
+
+    pub async fn rule(&self, key: &str) -> anyhow::Result<Rule> {
+        self.send(self.http.get(self.url(&format!("/rules/{}", seg(key)))))
+            .await
+    }
+
+    pub async fn delete_rule(&self, key: &str) -> anyhow::Result<AppliedRules> {
+        self.send(self.http.delete(self.url(&format!("/rules/{}", seg(key)))))
+            .await
     }
 
     pub async fn reconcile(&self, key: &str) -> anyhow::Result<Reconcile> {

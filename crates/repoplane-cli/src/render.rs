@@ -3,7 +3,8 @@
 
 use chrono::{DateTime, Utc};
 
-use repoplane_proto::api::{Connection, Repository};
+use repoplane_proto::api::{Connection, Repository, Selector};
+use repoplane_proto::rule::{Applied, Check, FileCheck, Rule};
 
 use crate::coverage::Coverage;
 
@@ -208,6 +209,97 @@ pub fn connection(c: &Connection) -> String {
     out
 }
 
+/// A rule's check in one line: `file exists: CODEOWNERS | .github/CODEOWNERS`.
+pub fn check(c: &Check) -> String {
+    let verb = match c.file {
+        FileCheck::Exists => "exists",
+        FileCheck::Absent => "absent",
+    };
+    let what = match &c.glob {
+        Some(g) => format!("glob {g}"),
+        None => c.path.join(" | "),
+    };
+    format!("file {verb}: {what}")
+}
+
+/// A selector in one line, as the flags that would write it: `--topic service --archived
+/// false`, or `all` for every repository.
+pub fn selector(s: &Selector) -> String {
+    let mut parts: Vec<String> = s.topic.iter().map(|t| format!("--topic {t}")).collect();
+    if let Some(n) = &s.name {
+        parts.push(format!("--name {n}"));
+    }
+    if let Some(a) = s.archived {
+        parts.push(format!("--archived {a}"));
+    }
+    if parts.is_empty() {
+        "all".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// `rule list`: one row per rule, by name.
+pub fn rules(items: &[Rule]) -> String {
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|r| {
+            vec![
+                r.name.clone(),
+                check(&r.check),
+                selector(&r.select),
+                r.id.to_string(),
+            ]
+        })
+        .collect();
+    table(&["RULE", "CHECK", "SELECT", "ID"], &rows)
+}
+
+/// What `rule apply` and `rule delete` did, rule by rule.
+pub fn applied(items: &[Applied]) -> String {
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|a| {
+            vec![
+                a.rule.name.clone(),
+                a.change.as_str().into(),
+                check(&a.rule.check),
+                selector(&a.rule.select),
+            ]
+        })
+        .collect();
+    table(&["RULE", "CHANGE", "CHECK", "SELECT"], &rows)
+}
+
+/// `rule show`: one rule, field by field.
+pub fn rule(r: &Rule) -> String {
+    let fields = [
+        ("ID", r.id.to_string()),
+        ("Name", r.name.clone()),
+        (
+            "Description",
+            r.description.clone().unwrap_or_else(|| ABSENT.into()),
+        ),
+        ("Check", check(&r.check)),
+        ("Select", selector(&r.select)),
+        ("Version", r.version.to_string()),
+        ("Evaluator", r.evaluator_version.to_string()),
+        ("Digest", r.digest.clone()),
+        (
+            "Created",
+            r.created_at.format("%Y-%m-%d %H:%M:%SZ").to_string(),
+        ),
+        (
+            "Updated",
+            r.updated_at.format("%Y-%m-%d %H:%M:%SZ").to_string(),
+        ),
+    ];
+    fields
+        .iter()
+        .map(|(k, v)| format!("{k:<13}{v}\n"))
+        .collect()
+}
+
 /// A number, or `—` when it is not known.
 fn count(n: Option<i64>) -> String {
     n.map_or(ABSENT.into(), |n| n.to_string())
@@ -257,6 +349,36 @@ pub fn runs(rows: &[Coverage]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_check_and_a_selector_read_in_one_line() {
+        use repoplane_proto::rule::{Check, FileCheck};
+        let paths = Check {
+            file: FileCheck::Exists,
+            path: vec!["CODEOWNERS".into(), ".github/CODEOWNERS".into()],
+            glob: None,
+        };
+        assert_eq!(
+            check(&paths),
+            "file exists: CODEOWNERS | .github/CODEOWNERS"
+        );
+        let glob = Check {
+            file: FileCheck::Absent,
+            path: vec![],
+            glob: Some("**/.env".into()),
+        };
+        assert_eq!(check(&glob), "file absent: glob **/.env");
+        assert_eq!(selector(&Selector::default()), "all");
+        let s = Selector {
+            topic: vec!["service".into()],
+            name: Some("*-starter".into()),
+            archived: Some(false),
+        };
+        assert_eq!(
+            selector(&s),
+            "--topic service --name *-starter --archived false"
+        );
+    }
     use super::*;
     use chrono::Utc;
     use repoplane_proto::api::{HeadRefresh, Reconcile, Sync};

@@ -5,6 +5,7 @@ pub mod api;
 pub mod forge;
 pub mod id;
 pub mod inventory;
+pub mod rule;
 pub mod secret;
 
 pub use forge::{Caps, ForgeKind};

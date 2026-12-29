@@ -173,6 +173,7 @@ pub struct RepositoryList {
 /// Which repositories an operation acts on (ADR 0015): what the inventory records about them,
 /// never their contents. Every field is optional and they combine with AND; empty selects all.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Selector {
     /// Repositories with any of these topics. A forge without topics cannot answer: those
     /// repositories are unknown, neither selected nor ruled out.
@@ -216,7 +217,7 @@ impl Selector {
 }
 
 /// A string or a list of strings, so `"topic": "node"` and `"topic": ["node", "go"]` both read.
-fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum OneOrMany {

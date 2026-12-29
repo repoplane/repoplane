@@ -14,6 +14,7 @@ use repoplane_e2e::{
 };
 use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{HeadRefresh, Reconcile, RepositoryStatus, Sync};
+use repoplane_proto::rule::{AppliedRules, Change, Rule, RuleList};
 
 type Scenario<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>>;
 
@@ -74,6 +75,11 @@ async fn inventory() {
             Box::pin(table_output(&s)),
         ),
         ("direct lookup by id", false, Box::pin(direct_lookup(&s))),
+        (
+            "rules apply from a file, by name",
+            false,
+            Box::pin(rules_apply(&s)),
+        ),
         (
             "head refresh reads only its targets",
             false,
@@ -469,6 +475,90 @@ async fn table_output(s: &Suite) -> anyhow::Result<()> {
     let cols: Vec<&str> = line.split_whitespace().collect();
     anyhow::ensure!(cols[1..4] == ["main", "false", "b8a1a303"], "{line}");
     anyhow::ensure!(cols[4..] == ["node", "service"], "{line}");
+    Ok(())
+}
+
+/// Rules go through the CLI and the API as a file is written: applied by name, unchanged when
+/// applied again, a new version when edited, pruned when the file stops naming them, and shown
+/// and deleted by name. Nothing is evaluated: no forge is called.
+async fn rules_apply(s: &Suite) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("rules.yaml");
+    let path = file.to_str().context("a temporary path in UTF-8")?;
+    let apply = async |yaml: &str, prune: bool| -> anyhow::Result<AppliedRules> {
+        std::fs::write(&file, yaml)?;
+        let mut args = vec!["rule", "apply", "-f", path];
+        if prune {
+            args.push("--prune");
+        }
+        s.stack.cli_json::<AppliedRules>(&args).await
+    };
+    let changes = |a: &AppliedRules| -> Vec<(String, Change)> {
+        a.items
+            .iter()
+            .map(|i| (i.rule.name.clone(), i.change))
+            .collect()
+    };
+    let both = "- name: e2e-codeowners\n  select: { archived: false }\n  check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS] }\n- name: e2e-no-dotenv\n  check: { file: absent, glob: \"**/.env\" }\n";
+    let a = apply(both, false).await?;
+    anyhow::ensure!(
+        changes(&a)
+            == [
+                ("e2e-codeowners".to_string(), Change::Created),
+                ("e2e-no-dotenv".to_string(), Change::Created)
+            ],
+        "first apply: {:?}",
+        changes(&a)
+    );
+    let first = a.items[0].rule.version;
+    let a = apply(both, false).await?;
+    anyhow::ensure!(
+        a.items.iter().all(|i| i.change == Change::Unchanged),
+        "applied again: {:?}",
+        changes(&a)
+    );
+
+    // Edited and pruned: the selector changes, the other rule is no longer in the file.
+    let one = "- name: e2e-codeowners\n  check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS] }\n";
+    let a = apply(one, true).await?;
+    anyhow::ensure!(
+        changes(&a)
+            == [
+                ("e2e-codeowners".to_string(), Change::Updated),
+                ("e2e-no-dotenv".to_string(), Change::Deleted)
+            ],
+        "edited and pruned: {:?}",
+        changes(&a)
+    );
+    let shown: Rule = s
+        .stack
+        .cli_json(&["rule", "show", "e2e-codeowners"])
+        .await?;
+    anyhow::ensure!(
+        shown.version != first && shown.select.archived.is_none(),
+        "show: {shown:?}"
+    );
+    let table = s.stack.cli(&["rule", "list"]).await?;
+    anyhow::ensure!(
+        table.contains("file exists: .github/CODEOWNERS | CODEOWNERS")
+            && !table.contains("e2e-no-dotenv"),
+        "{table}"
+    );
+
+    // A mistake in the file applies nothing, and says where.
+    std::fs::write(
+        &file,
+        "- name: e2e-typo\n  check: { file: exists, paths: a }\n",
+    )?;
+    let (code, _, err) = s.stack.cli_raw(&["rule", "apply", "-f", path]).await?;
+    anyhow::ensure!(
+        code == Some(1) && err.contains("unknown field `paths`"),
+        "{code:?} {err}"
+    );
+
+    s.stack.cli(&["rule", "delete", "e2e-codeowners"]).await?;
+    let left: RuleList = s.stack.cli_json(&["rule", "list"]).await?;
+    anyhow::ensure!(left.items.is_empty(), "left: {:?}", left.items);
     Ok(())
 }
 

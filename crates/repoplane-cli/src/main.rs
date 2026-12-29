@@ -19,6 +19,8 @@ use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{AuthMode, Connection, CreateConnection, RunStatus, Selector};
 use repoplane_proto::id::{self, Hrf, Rec, Syn};
 
+use repoplane_proto::rule::{ApplyRules, RuleSpec};
+
 use crate::client::{Client, RepoQuery};
 use crate::coverage::{Asked, Covered, Uncertain, Who};
 
@@ -55,6 +57,9 @@ enum Command {
     /// The repository inventory.
     #[command(subcommand)]
     Repo(RepoCmd),
+    /// Check rules: what should be true of each repository's tree, kept in a YAML file.
+    #[command(subcommand)]
+    Rule(RuleCmd),
     /// Runs of every kind, by id: reconciles (rec_…), head refreshes (hrf_…) and syncs
     /// (syn_…). Every command that starts a run prints its id on stderr first.
     #[command(subcommand)]
@@ -233,6 +238,36 @@ enum RepoCmd {
 }
 
 #[derive(Subcommand)]
+enum RuleCmd {
+    /// Create or update the rules in a YAML file, matched on their names.
+    ///
+    /// The others are left alone unless --prune. All or nothing: one rule that is not valid
+    /// applies none. A rules file:
+    ///
+    /// - name: codeowners
+    ///   description: Every service names its owners.
+    ///   select: { topic: service, archived: false }
+    ///   check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS] }
+    /// - name: no-dotenv
+    ///   check: { file: absent, glob: "**/.env" }
+    #[command(verbatim_doc_comment)]
+    Apply {
+        /// The rules file; `-` reads stdin.
+        #[arg(short, long)]
+        file: std::path::PathBuf,
+        /// Also delete every rule the file does not name, so the file is the whole set.
+        #[arg(long)]
+        prune: bool,
+    },
+    /// List the rules.
+    List,
+    /// Show one rule, by name or id.
+    Show { rule: String },
+    /// Delete one rule, by name or id. The scans that used it still read it.
+    Delete { rule: String },
+}
+
+#[derive(Subcommand)]
 enum RunCmd {
     /// Show a run as it is now: a reconcile (rec_…), a head refresh (hrf_…) or a sync (syn_…).
     /// Exits 1 if it failed, else 0, finished or not; `run wait` waits for it to end.
@@ -272,6 +307,29 @@ impl RunKind {
             anyhow::bail!("{id:?} is not a run id: want rec_…, hrf_… or syn_…")
         }
     }
+}
+
+/// A rules file: a YAML list of rules, each checked here first so a mistake names its line
+/// before anything is sent.
+fn read_rules(path: &std::path::Path) -> anyhow::Result<Vec<RuleSpec>> {
+    let raw = if path.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin()).context("read the rules from stdin")?
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
+    };
+    parse_rules(&raw).with_context(|| match path.as_os_str() == "-" {
+        true => "the rules on stdin".to_string(),
+        false => path.display().to_string(),
+    })
+}
+
+fn parse_rules(raw: &str) -> anyhow::Result<Vec<RuleSpec>> {
+    let rules: Vec<RuleSpec> = serde_yaml_ng::from_str(raw)?;
+    anyhow::ensure!(!rules.is_empty(), "no rules: want a YAML list of rules");
+    for r in &rules {
+        r.canonical().map_err(anyhow::Error::msg)?;
+    }
+    Ok(rules)
 }
 
 /// A --timeout: a duration, never zero, which would leave no time to start or read a run
@@ -408,6 +466,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             )
             .await;
             return report_runs(out, asked, wait, require_complete);
+        }
+        Command::Rule(RuleCmd::Apply { file, prune }) => {
+            let rules = read_rules(&file)?;
+            let a = api.apply_rules(&ApplyRules { rules, prune }).await?;
+            print(out, render::applied(&a.items), &a)?;
+        }
+        Command::Rule(RuleCmd::List) => {
+            let l = api.rules().await?;
+            print(out, render::rules(&l.items), &l)?;
+        }
+        Command::Rule(RuleCmd::Show { rule }) => {
+            let r = api.rule(&rule).await?;
+            print(out, render::rule(&r), &r)?;
+        }
+        Command::Rule(RuleCmd::Delete { rule }) => {
+            let a = api.delete_rule(&rule).await?;
+            print(out, render::applied(&a.items), &a)?;
         }
         Command::Run(RunCmd::Show { id }) => {
             return show_run(&api, out, &resume, &id, None, false).await;
@@ -836,6 +911,46 @@ fn exit(e: coverage::Exit) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+
+    /// A rules file is checked before anything is sent: a typo names its line, a rule that is
+    /// not valid names the rule, and an empty file is refused, lest --prune delete every rule.
+    #[test]
+    fn a_rules_file_is_checked_here_first() {
+        let ok = parse_rules(
+            "- name: codeowners\n  select: { topic: service }\n  check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS] }\n- name: no-dotenv\n  check: { file: absent, glob: \"**/.env\" }\n",
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[1].check.glob.as_deref(), Some("**/.env"));
+        let typo = parse_rules("- name: x\n  check: { file: exists, paths: a }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            typo.contains("unknown field `paths`") && typo.contains("line 2"),
+            "{typo}"
+        );
+        let bad = parse_rules("- name: x\n  check: { file: exists }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(bad.starts_with("rule x: "), "{bad}");
+        for empty in ["[]", ""] {
+            assert!(parse_rules(empty).is_err(), "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn rule_commands_parse() {
+        let cli =
+            Cli::try_parse_from(["repoplane", "rule", "apply", "-f", "rules.yaml", "--prune"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rule(RuleCmd::Apply { prune: true, .. })
+        ));
+        assert!(Cli::try_parse_from(["repoplane", "rule", "apply"]).is_err());
+        let cli = Cli::try_parse_from(["repoplane", "rule", "delete", "codeowners"]).unwrap();
+        assert!(matches!(cli.command, Command::Rule(RuleCmd::Delete { .. })));
+    }
     use super::*;
 
     #[test]
