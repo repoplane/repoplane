@@ -25,6 +25,7 @@ use repoplane_proto::{Caps, ForgeKind};
 use tokio_util::sync::CancellationToken;
 
 pub use error::{Class, ForgeError};
+pub use git::Head;
 pub use http::{ReqwestTransport, ScriptedTransport, Transport};
 pub use token::Token;
 
@@ -60,9 +61,11 @@ pub trait Lister: Send + Sync {
     async fn page(&self, cursor: Option<&str>) -> Result<Page, ForgeError>;
 
     /// The default-branch HEAD of each repository, in order, each with its own outcome: a
-    /// repository that could not be read does not hide the others'. `Ok(None)` where there is no
-    /// HEAD: an empty repository, or one the forge will not read (a disabled Azure DevOps one).
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Option<String>, ForgeError>>;
+    /// repository that could not be read does not hide the others'. What was found is a
+    /// [`Head`]: the branch's commit, an empty repository, a branch no longer there, or no
+    /// repository at all; an error is what could not be told (a disabled Azure DevOps
+    /// repository is [`ForgeError::Unreadable`]).
+    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Head, ForgeError>>;
 
     /// Looks one repository up by the forge's own id, outside the listing. `None` when the
     /// forge says it is gone, or it now belongs to another organisation.
@@ -234,7 +237,7 @@ mod tests {
         async fn page(&self, cursor: Option<&str>) -> Result<Page, ForgeError> {
             Ok(self.0.iter().find(|(c, _)| *c == cursor).unwrap().1.clone())
         }
-        async fn heads(&self, _: &[Listed]) -> Vec<Result<Option<String>, ForgeError>> {
+        async fn heads(&self, _: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
             Vec::new()
         }
         async fn get(&self, _: &str) -> Result<Option<Listed>, ForgeError> {

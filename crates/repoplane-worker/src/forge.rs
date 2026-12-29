@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use repoplane_flow::activities::{ListPage, ListedPage, Lookup, MAX_RATE_LIMIT_WAIT, ReadHead};
-use repoplane_forge::{ForgeError, Listed, Lister, Transport};
+use repoplane_forge::{ForgeError, Head, Listed, Lister, Transport};
 use repoplane_proto::inventory::{ConnectionSpec, ObservedHead, RepoSnapshot, UnreadKind};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -176,8 +176,22 @@ pub async fn read_head(
         .next()
         .ok_or_else(|| ForgeError::protocol("worker", "heads() answered for no repository"))?;
     let [Listed { snapshot }] = listed;
+    let branch = snapshot.default_branch.as_deref().unwrap_or("");
     let (head, unread, unread_kind) = match answer {
-        Ok(head) => (head, None, UnreadKind::default()),
+        Ok(Head::At(sha)) => (Some(sha), None, UnreadKind::default()),
+        Ok(Head::Empty) => (None, None, UnreadKind::default()),
+        Ok(Head::MissingBranch { head }) => {
+            let now = head.map_or("names no branch".into(), |h| format!("is {h}"));
+            let why = format!(
+                "the default branch {branch} is not on the forge (HEAD {now}); the next \
+                 reconcile records the new one"
+            );
+            (None, Some(why), UnreadKind::MissingBranch)
+        }
+        Ok(Head::Gone) => {
+            let why = "the forge has no such repository, or the token cannot see it".to_string();
+            (None, Some(why), UnreadKind::Gone)
+        }
         Err(e @ ForgeError::Unreadable { .. }) => {
             (None, Some(e.to_string()), UnreadKind::Unavailable)
         }
@@ -280,6 +294,34 @@ mod tests {
         assert!(read_head(&fake, listed("5", "e").snapshot).await.is_err());
         let read = read_head(&fake, listed("6", "f").snapshot).await.unwrap();
         assert!(read.head.is_some() && read.unread.is_none());
+    }
+
+    /// Only an empty repository is an observed "no HEAD". A default branch the repository no
+    /// longer has, or no repository at all, is unread, saying why: the HEAD recorded before is
+    /// kept, never replaced by "no HEAD".
+    #[tokio::test]
+    async fn only_an_empty_repository_has_no_head() {
+        let fake = Fake::new(HashMap::new())
+            .answering("1", Head::Empty)
+            .answering(
+                "2",
+                Head::MissingBranch {
+                    head: Some("trunk".into()),
+                },
+            )
+            .answering("3", Head::Gone);
+        let empty = read_head(&fake, listed("1", "a").snapshot).await.unwrap();
+        assert_eq!((empty.head, empty.unread), (None, None));
+
+        let moved = read_head(&fake, listed("2", "b").snapshot).await.unwrap();
+        assert_eq!(moved.head, None);
+        assert_eq!(moved.unread_kind, UnreadKind::MissingBranch);
+        let why = moved.unread.unwrap();
+        assert!(why.contains("main") && why.contains("trunk"), "{why}");
+
+        let gone = read_head(&fake, listed("3", "c").snapshot).await.unwrap();
+        assert_eq!(gone.unread_kind, UnreadKind::Gone);
+        assert!(gone.unread.is_some());
     }
 
     /// A repository the forge refuses every read of (disabled) is unread too: never an

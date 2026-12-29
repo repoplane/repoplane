@@ -44,7 +44,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("duplicate external id {} ({})", s.external_id, s.full_name);
         }
         let head = match h {
-            Ok(h) => h.unwrap_or_else(|| "—".into()),
+            Ok(repoplane_forge::Head::At(sha)) => sha,
+            Ok(repoplane_forge::Head::Empty) => "— (empty)".into(),
+            Ok(repoplane_forge::Head::MissingBranch { head }) => {
+                format!(
+                    "— (branch gone; HEAD is {})",
+                    head.as_deref().unwrap_or("?")
+                )
+            }
+            Ok(repoplane_forge::Head::Gone) => "— (no such repository)".into(),
             Err(e) => format!("unread: {e}"),
         };
         println!(

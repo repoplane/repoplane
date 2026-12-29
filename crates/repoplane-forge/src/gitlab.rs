@@ -230,7 +230,7 @@ impl Lister for Gitlab {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Option<String>, ForgeError>> {
+    async fn heads(&self, repos: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
         let remotes = repos.iter().map(|r| self.remote(&r.snapshot)).collect();
         git::heads(FORGE, remotes, &self.git).await
     }

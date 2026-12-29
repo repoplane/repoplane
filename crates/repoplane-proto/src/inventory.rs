@@ -42,10 +42,10 @@ pub struct HeadTarget {
     pub repo: RepoSnapshot,
 }
 
-/// Why a HEAD was not read. Both leave it unread and the coverage partial; only a refusal of the
-/// token says anything about the token.
+/// Why a HEAD was not read. Every kind leaves it unread, the HEAD recorded before kept, and the
+/// coverage partial; only a refusal of the token says anything about the token.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum UnreadKind {
     /// The forge refused this token this repository (a 403): a token every repository
     /// refuses lacks a permission.
@@ -54,6 +54,12 @@ pub enum UnreadKind {
     /// The forge refuses every read of this repository, whatever the token (a disabled Azure
     /// DevOps repository).
     Unavailable,
+    /// The repository has refs, but not the default branch the inventory recorded: changed
+    /// since the last reconcile, which records the new one. Never an empty repository.
+    MissingBranch,
+    /// No such repository: deleted since the listing (the next reconcile marks it
+    /// inaccessible), or one the token cannot see.
+    Gone,
 }
 
 impl UnreadKind {
@@ -66,6 +72,8 @@ impl UnreadKind {
         match self {
             UnreadKind::Refused => "refused",
             UnreadKind::Unavailable => "unavailable",
+            UnreadKind::MissingBranch => "missing_branch",
+            UnreadKind::Gone => "gone",
         }
     }
 }
