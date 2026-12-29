@@ -1694,7 +1694,9 @@ async fn until_listed(
 }
 
 /// A HEAD describes a branch. When the default branch changes, the recorded HEAD described the
-/// old one: the next reconcile clears it, and the next head refresh reads the new branch's.
+/// old one: the next reconcile clears it, and the next head refresh reads the new branch's. A
+/// refresh that finds the recorded branch gone (changed since the last reconcile) leaves the
+/// repository unread and keeps its HEAD, never recording "no HEAD" as for an empty one.
 async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
     let sha = s
         .side
@@ -1746,6 +1748,42 @@ async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
     anyhow::ensure!(
         c.head.as_deref() == Some(sha.as_str()),
         "head {:?}, want {sha}",
+        c.head
+    );
+
+    // Back to main on the forge, and the branch repoplane recorded deleted: a refresh before
+    // any reconcile finds the repository without it.
+    env.forge
+        .update_settings(
+            "compliant",
+            Settings {
+                default_branch: Some("main".into()),
+                ..Settings::default()
+            },
+        )
+        .await?;
+    until_listed(s, &name, |r| r.default_branch.as_deref() == Some("main")).await?;
+    env.forge.delete_branch("compliant", "e2e-default").await?;
+    let h = s.stack.refresh_only(&s.connection, "compliant").await?;
+    let why = h
+        .unread_repositories
+        .iter()
+        .find(|u| u.full_name == name)
+        .map(|u| u.reason.clone());
+    anyhow::ensure!(
+        h.unread == 1
+            && h.observed == 0
+            && why
+                .as_deref()
+                .is_some_and(|w| w.contains("e2e-default is not on the forge")),
+        "a refresh of a branch gone: observed {}, unread {}, why {why:?}",
+        h.observed,
+        h.unread
+    );
+    let c = find(s.stack.repos(&s.connection, false).await?)?;
+    anyhow::ensure!(
+        c.head.as_deref() == Some(sha.as_str()),
+        "a branch gone keeps the HEAD recorded: {:?}, want {sha}",
         c.head
     );
     Ok(())

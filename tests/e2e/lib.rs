@@ -793,6 +793,27 @@ impl Stack {
         serde_json::from_str(&body).with_context(|| format!("decode: {body}"))
     }
 
+    /// A head refresh alone, with no reconcile before it, as only the API starts one: of the
+    /// repositories named `name`, waited for with `run wait`.
+    pub async fn refresh_only(&self, connection: &str, name: &str) -> anyhow::Result<HeadRefresh> {
+        let path = format!("/v1/connections/{connection}/head-refreshes");
+        let resp = reqwest::Client::new()
+            .post(format!("{}{path}", self.api_url))
+            .bearer_auth(&self.api_token)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        anyhow::ensure!(status.is_success(), "POST {path}: {status} {body}");
+        let started: HeadRefresh =
+            serde_json::from_str(&body).with_context(|| format!("decode: {body}"))?;
+        let id = started.id.to_string();
+        self.cli_json::<Report<HeadRefresh>>(&["run", "wait", &id, "--timeout", "20m"])
+            .await?
+            .one()
+    }
+
     /// `sync --no-heads`: a reconcile, waited for.
     pub async fn reconcile(&self, connection: &str) -> anyhow::Result<Reconcile> {
         self.cli_json::<Report<Reconcile>>(&["sync", connection, "--no-heads", "--timeout", "20m"])

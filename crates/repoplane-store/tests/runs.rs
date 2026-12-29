@@ -38,6 +38,7 @@ async fn runs() {
     a_refresh_keeps_the_coverage_of_its_own_selection(&store).await;
     a_connection_counts_the_heads_of_its_active_repositories(&store).await;
     a_repository_unavailable_to_every_token_leaves_a_refresh_partial(&store).await;
+    a_missing_branch_or_repository_is_unread_not_empty(&store).await;
     disabled_repositories_recorded_as_empty_were_never_read(&store).await;
     a_nul_character_is_the_callers_mistake(&store).await;
     a_refresh_remembers_whether_the_inventory_was_known(&store).await;
@@ -889,6 +890,51 @@ async fn a_repository_unavailable_to_every_token_leaves_a_refresh_partial(store:
     let run = store.head_refresh(r).await.unwrap();
     assert_eq!(run.status, RunStatus::Succeeded);
     assert_eq!((run.observed, run.unread), (1, 1));
+}
+
+/// A default branch the repository no longer has, or no repository at all, is unread with its
+/// kind: the HEAD recorded before stays, the refresh is partial and never failed for it, and
+/// only an empty repository is recorded as having no HEAD.
+async fn a_missing_branch_or_repository_is_unread_not_empty(store: &Store) {
+    let c = connection(store, "q-missing").await;
+    reconcile(
+        store,
+        &c,
+        &[repo("moved", "main", &[]), repo("deleted", "main", &[])],
+    )
+    .await;
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(
+            r,
+            &[head("moved", "main", '1'), head("deleted", "main", '2')],
+        )
+        .await
+        .unwrap();
+    store.finish_refresh(r).await.unwrap();
+
+    let (r, _) = refresh(store, &c, Selector::default()).await;
+    let missing = ObservedHead {
+        unread: Some("the default branch main is not on the forge (HEAD is trunk)".into()),
+        unread_kind: UnreadKind::MissingBranch,
+        ..unread("moved", "main")
+    };
+    let gone = ObservedHead {
+        unread: Some("the forge has no such repository, or the token cannot see it".into()),
+        unread_kind: UnreadKind::Gone,
+        ..unread("deleted", "main")
+    };
+    store.record_heads(r, &[missing, gone]).await.unwrap();
+    store.finish_refresh(r).await.unwrap();
+    let run = store.head_refresh(r).await.unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!((run.observed, run.unread), (0, 2));
+    let heads = heads_of(store, &c).await;
+    assert!(
+        heads.contains(&("moved".into(), Some("1".repeat(40))))
+            && heads.contains(&("deleted".into(), Some("2".repeat(40)))),
+        "the HEADs recorded before stay: {heads:?}"
+    );
 }
 
 /// Migration 0009: workers before it recorded a disabled Azure DevOps repository as read with

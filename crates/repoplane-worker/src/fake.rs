@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use repoplane_forge::{ForgeError, Listed, Lister, Page};
+use repoplane_forge::{ForgeError, Head, Listed, Lister, Page};
 use repoplane_proto::ForgeKind;
 use repoplane_proto::inventory::RepoSnapshot;
 
@@ -17,6 +17,8 @@ pub struct Fake {
     forbidden: std::collections::HashSet<String>,
     /// Repositories the forge refuses every read of, whatever the token (disabled).
     unreadable: std::collections::HashSet<String>,
+    /// What reading a repository's HEAD finds, when it is not a commit.
+    answers: HashMap<String, Head>,
 }
 
 impl Fake {
@@ -27,6 +29,7 @@ impl Fake {
             failing: HashMap::new(),
             forbidden: Default::default(),
             unreadable: Default::default(),
+            answers: HashMap::new(),
         }
     }
 
@@ -37,6 +40,12 @@ impl Fake {
     }
 
     /// Makes the forge refuse the token `id`'s HEAD, and only that one.
+    /// Makes reading `id`'s HEAD find `head`: an empty repository, a missing branch, none.
+    pub fn answering(mut self, id: &str, head: Head) -> Fake {
+        self.answers.insert(id.to_string(), head);
+        self
+    }
+
     pub fn forbidden(mut self, id: &str) -> Fake {
         self.forbidden.insert(id.to_string());
         self
@@ -85,7 +94,7 @@ impl Lister for Fake {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Option<String>, ForgeError>> {
+    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Head, ForgeError>> {
         self.asked
             .lock()
             .unwrap()
@@ -114,7 +123,11 @@ impl Lister for Fake {
                     message: "connection reset".into(),
                 }),
                 Some(false) => Err(ForgeError::Config("the token was refused".into())),
-                None => Ok(Some("a".repeat(40))),
+                None => Ok(self
+                    .answers
+                    .get(&r.snapshot.external_id)
+                    .cloned()
+                    .unwrap_or_else(|| Head::At("a".repeat(40)))),
             })
             .collect()
     }
