@@ -147,8 +147,9 @@ otherwise; `scan_targets` is the table that grows (one row per rule and target p
 
 **One scan per connection**, as a head refresh is: the workflow runs on one connection's worker
 queue, and a failing connection does not touch the others. `repoplane check` submits one scan per
-connection a rule selects from and reports them together, as `repo refresh-heads` does; each
-`scn_` id is waitable on its own.
+connection a rule selects from and reports them together, as `sync` does: each scan is started,
+then waited for on its own, under one `--timeout` for the whole command; each `scn_` id is
+waitable on its own.
 
 ```text
 ScanWorkflow (scn_…, ADR 0012)
@@ -226,14 +227,16 @@ $ repoplane rule apply -f rules.yaml [--prune]
 $ repoplane rule list
 $ repoplane rule show codeowners
 $ repoplane check                                    # every rule, every connection, wait
-$ repoplane check --rule codeowners --force          # ignore cached results
+$ repoplane check lab --rule codeowners --force      # one connection; ignore cached results
 $ repoplane check --require-complete --fail-on-violation -o json
-$ repoplane repo list --rule codeowners --verdict fail
+$ repoplane repo list lab --rule codeowners --verdict fail
 $ repoplane run wait scn_… --require-complete --fail-on-violation
 ```
 
-`check` waits by default (`--async` to return) and prints the `{items, summary, warnings}`
-report, with a row per rule and connection:
+`check [<connection>]` takes its arguments as `sync` does: the connection first, `--async`,
+`--timeout` (a hard limit on the whole command, as for `sync`), `--require-complete`. It waits by
+default and prints the `{items, summary, warnings}` report, with a row per rule and connection;
+`run show` and `run wait` of a `scn_` print the same table and report, as they do for every run:
 
 ```text
 RULE        CONNECTION  SELECTED  PASS  FAIL  ERROR  INCOMPLETE  EVALUATED  CACHED  COVERAGE  COMPLIANT
@@ -248,9 +251,9 @@ coverage. `complete` is every target covered, with no unselected repository.
 | Exit | Meaning |
 |---|---|
 | 0 | success |
-| 1 | a run failed, a request failed, or `--require-complete` and not complete |
-| 2 | invalid arguments (clap) |
-| 3 | a wait ran out |
+| 1 | a run failed, a request failed, there is no connection, or `--require-complete` and not complete |
+| 2 | invalid arguments (clap), `--timeout 0s` |
+| 3 | `--timeout` ran out while a scan was still going |
 | 4 | `--fail-on-violation` and at least one confirmed `fail` |
 
 When several apply, the first in this order wins: operational failure (1), timeout (3),
@@ -268,6 +271,9 @@ flags, and the resume hint carries both, as `--require-complete` is carried toda
 - **Parked items** in `TODO.md` move up: a scan observes under the same 6,600-target limit as a
   refresh, so "each slice reads its own targets" is needed before scans of large fleets. GraphQL
   HEADs for GitLab stay parked: a scan's cost is its fetches.
+- **A rule's selector a connection cannot answer** (a topic on Azure DevOps) is not refused, as
+  it is for a command's `--topic`: a rule outlives the fleet it was written for. That connection's
+  row is incomplete with reason `unselected`, as the API already counts it.
 - **Selectors** gain `connection` (in ADR 0015's table, not implemented) once a rule should apply
   to one connection only; until then a rule applies to every connection.
 
