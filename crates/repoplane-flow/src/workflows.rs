@@ -207,8 +207,8 @@ fn fail(message: String) -> WorkflowTermination {
     ApplicationFailure::non_retryable(message).into()
 }
 
-/// `sync` (and the first step of `sync --heads`): brings the inventory in sync with the organisation. Lists every
-/// page, records it, looks up by id every known repository the listing did not return, and
+/// `sync --no-heads`, and the first step of `sync`: brings the inventory in sync with the
+/// organisation. Lists every page, records it, looks up by id every known repository the listing did not return, and
 /// only then marks the ones the forge confirms gone (ADR 0005).
 #[workflow]
 #[derive(Default)]
@@ -395,7 +395,7 @@ async fn lookups(
     record_for(ctx, input.reconcile, still_there).await
 }
 
-/// `repo refresh-heads`: reads the default-branch HEAD of the repositories the refresh was
+/// The second step of `sync`, or `POST …/head-refreshes`: reads the default-branch HEAD of the repositories the refresh was
 /// given and records them, in child workflows of at most [`SLICE`] repositories that all run at
 /// once. Lists nothing, changes nothing but HEADs.
 #[workflow]
@@ -506,7 +506,7 @@ async fn read_heads(
     Ok(())
 }
 
-/// `sync --heads`: a reconcile, then a head refresh of every repository it left active, each
+/// `sync`: a reconcile, then a head refresh of every repository it left active, each
 /// as a child workflow under its own run id, so each step is a run of its own too, readable and
 /// recorded as when it is run alone. A step that fails has recorded why; the sync records it
 /// again, as the reason the sync stopped.

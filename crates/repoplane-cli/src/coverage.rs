@@ -296,15 +296,6 @@ impl From<&Connection> for Who {
     }
 }
 
-impl From<Connection> for Who {
-    fn from(c: Connection) -> Who {
-        Who {
-            name: c.name,
-            forge: c.forge,
-        }
-    }
-}
-
 impl From<&Reconcile> for Who {
     fn from(r: &Reconcile) -> Who {
         Who {
@@ -355,7 +346,7 @@ pub enum Asked<R> {
 }
 
 /// The warning for a request whose outcome is not known.
-pub fn uncertain(c: &Who, what: &str, u: &Uncertain) -> String {
+fn uncertain(c: &Who, what: &str, u: &Uncertain) -> String {
     if u.accepted {
         format!(
             "{}: the API started the {what}, but its answer could not be read: {}",
@@ -467,10 +458,15 @@ impl Covered for Reconcile {
         self.error.as_deref()
     }
     fn succeeded(&self, _: &Who, _: bool, row: &mut Coverage, _: &mut Vec<String>) {
-        row.discovered = Some(self.discovered);
-        row.recorded = Some(self.recorded);
-        row.inaccessible = Some(self.inaccessible);
+        reconciled(self, row);
     }
+}
+
+/// The counts of a reconcile that succeeded.
+fn reconciled(r: &Reconcile, row: &mut Coverage) {
+    row.discovered = Some(r.discovered);
+    row.recorded = Some(r.recorded);
+    row.inaccessible = Some(r.inaccessible);
 }
 
 /// A head refresh is complete only when it observed every target it froze, from a known
@@ -575,9 +571,7 @@ impl Covered for Sync {
     }
     fn known(&self, row: &mut Coverage) {
         if self.reconcile.status == RunStatus::Succeeded {
-            let mut ignored = Vec::new();
-            let who = Who::from(self);
-            self.reconcile.succeeded(&who, false, row, &mut ignored);
+            reconciled(&self.reconcile, row);
         }
         if let Some(h) = &self.head_refresh {
             h.known(row);
@@ -767,7 +761,7 @@ mod tests {
             full_name: "acme/secret".into(),
             reason: "git ls-remote: 403".into(),
         }];
-        let report = report(vec![(gh.clone(), Asked::Run(Box::new(r), true))]);
+        let report = report(vec![(&gh, Asked::Run(Box::new(r), true))]);
         let w = report.warnings.join("\n");
         assert!(
             w.contains("gh: unread acme/secret: git ls-remote: 403"),
@@ -775,7 +769,7 @@ mod tests {
         );
         assert!(w.contains("gh: unread … and 1 more"), "{w}");
         let all = run(&gh, RunStatus::Succeeded, 3, 0);
-        let report = super::report(vec![(gh, Asked::Run(Box::new(all), true))]);
+        let report = super::report(vec![(&gh, Asked::Run(Box::new(all), true))]);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
@@ -783,7 +777,7 @@ mod tests {
     fn a_refresh_that_read_everything_is_complete() {
         let gh = conn("gh", ForgeKind::Github);
         let r = report(vec![(
-            gh.clone(),
+            &gh,
             Asked::Run(Box::new(run(&gh, RunStatus::Succeeded, 4, 0)), true),
         )]);
         assert!(r.complete() && r.warnings.is_empty());
@@ -798,7 +792,7 @@ mod tests {
         let mut undecided = run(&gh, RunStatus::Succeeded, 4, 0);
         undecided.unselected = Some(3);
         undecided.unselected_reason = Some("github did not report their topics".into());
-        let r = report(vec![(gh.clone(), Asked::Run(Box::new(undecided), true))]);
+        let r = report(vec![(&gh, Asked::Run(Box::new(undecided), true))]);
         assert!(!r.complete());
         assert_eq!(r.summary.connections[0].status, Status::Partial);
         assert_eq!(r.summary.connections[0].unselected, Some(3));
@@ -811,7 +805,7 @@ mod tests {
         // A refresh from before the API counted it: unknown, so not complete.
         let mut old = run(&gh, RunStatus::Succeeded, 4, 0);
         old.unselected = None;
-        let r = report(vec![(gh.clone(), Asked::Run(Box::new(old), true))]);
+        let r = report(vec![(&gh, Asked::Run(Box::new(old), true))]);
         assert_eq!(r.summary.connections[0].status, Status::Partial);
         assert_eq!(r.summary.connections[0].unselected, None);
     }
@@ -827,7 +821,7 @@ mod tests {
     #[test]
     fn a_success_that_missed_targets_is_partial() {
         let gh = conn("gh", ForgeKind::Github);
-        let r = report(vec![(gh.clone(), succeeded(&gh, 100, 97, 0))]);
+        let r = report(vec![(&gh, succeeded(&gh, 100, 97, 0))]);
         let row = &r.summary.connections[0];
         assert_eq!(row.status, Status::Partial);
         assert_eq!(
@@ -844,7 +838,7 @@ mod tests {
         // The run succeeded: without --require-complete, that is a success.
         assert_eq!(r.exit(true, false), Exit::Ok);
 
-        let all = report(vec![(gh.clone(), succeeded(&gh, 100, 100, 0))]);
+        let all = report(vec![(&gh, succeeded(&gh, 100, 100, 0))]);
         assert!(all.complete());
         assert_eq!(all.summary.connections[0].unobserved, Some(0));
         assert_eq!(all.exit(true, true), Exit::Ok);
@@ -860,16 +854,16 @@ mod tests {
         let lost = run(&gl, RunStatus::Queued, 8, 0);
         let lost_id = lost.id;
         let r = report(vec![
-            (gh.clone(), succeeded(&gh, 4, 4, 0)),
+            (&gh, succeeded(&gh, 4, 4, 0)),
             (
-                gl.clone(),
+                &gl,
                 Asked::Unavailable(
                     Box::new(lost),
                     "the API answered 502 Bad Gateway".into(),
                     format!("repoplane run wait {lost_id}"),
                 ),
             ),
-            (ado.clone(), succeeded(&ado, 3, 3, 0)),
+            (&ado, succeeded(&ado, 3, 3, 0)),
         ]);
         assert_eq!(r.summary.connections.len(), 3);
         // Every refresh started is an item, the lost one as last seen (queued): the row, not
@@ -900,22 +894,19 @@ mod tests {
         let gh = conn("gh", ForgeKind::Github);
         let pending = || Asked::Run(Box::new(run(&gh, RunStatus::Running, 2, 0)), true);
         let failed = report(vec![
-            (gh.clone(), pending()),
+            (&gh, pending()),
             (
-                gh.clone(),
+                &gh,
                 Asked::Run(Box::new(run(&gh, RunStatus::Failed, 2, 0)), true),
             ),
         ]);
         assert_eq!(failed.exit(true, true), Exit::Failed);
-        let waiting = report(vec![
-            (gh.clone(), pending()),
-            (gh.clone(), succeeded(&gh, 2, 1, 1)),
-        ]);
+        let waiting = report(vec![(&gh, pending()), (&gh, succeeded(&gh, 2, 1, 1))]);
         assert_eq!(waiting.exit(true, true), Exit::Unfinished);
         assert_eq!(waiting.exit(true, true).code(), 3);
         // Not waited for: not a timeout, but not complete either.
         let detached = report(vec![(
-            gh.clone(),
+            &gh,
             Asked::Run(Box::new(run(&gh, RunStatus::Queued, 2, 0)), false),
         )]);
         assert_eq!(detached.exit(false, false), Exit::Ok);
@@ -951,17 +942,14 @@ mod tests {
         // A refresh of it targets nothing and succeeds: still not known to be complete.
         let mut blind = run(&fresh, RunStatus::Succeeded, 0, 0);
         blind.inventory_known = Some(false);
-        let r = report(vec![(
-            fresh.clone(),
-            Asked::Run(Box::new(blind.clone()), true),
-        )]);
+        let r = report(vec![(&fresh, Asked::Run(Box::new(blind.clone()), true))]);
         assert_eq!(r.summary.connections[0].status, Status::Unknown);
         assert_eq!(r.exit(true, true), Exit::Incomplete);
         // Shown again once the connection has been reconciled: the refresh is what it was. The
         // row is judged from the refresh, not from the connection now.
         let reconciled = conn("fresh", ForgeKind::Github);
         let r = report(vec![(
-            reconciled,
+            &reconciled,
             Asked::Run(Box::new(blind.clone()), true),
         )]);
         assert_eq!(r.summary.connections[0].status, Status::Unknown);
@@ -970,21 +958,18 @@ mod tests {
         // cannot say, so it is not complete.
         let mut old = blind;
         old.inventory_known = None;
-        let r = report(vec![(
-            fresh.clone(),
-            Asked::Run(Box::new(old.clone()), true),
-        )]);
+        let r = report(vec![(&fresh, Asked::Run(Box::new(old.clone()), true))]);
         assert_eq!(r.summary.connections[0].status, Status::Unknown);
         old.targeted = 2;
         old.observed = 2;
-        let r = report(vec![(fresh.clone(), Asked::Run(Box::new(old), true))]);
+        let r = report(vec![(&fresh, Asked::Run(Box::new(old), true))]);
         assert!(r.complete(), "{:?}", r.warnings);
 
         let empty = conn("empty", ForgeKind::Github);
         let r = list(std::slice::from_ref(&empty), Vec::new(), BTreeMap::new());
         assert!(r.complete());
         assert_eq!(r.summary.connections[0].listed, Some(0));
-        let r = report(vec![(empty.clone(), succeeded(&empty, 0, 0, 0))]);
+        let r = report(vec![(&empty, succeeded(&empty, 0, 0, 0))]);
         assert!(r.complete());
     }
 
@@ -1036,7 +1021,7 @@ mod tests {
             RunStatus::Succeeded,
             Some(run(&lab, RunStatus::Succeeded, 5, 0)),
         );
-        let r = report(vec![(lab.clone(), Asked::Run(Box::new(all), true))]);
+        let r = report(vec![(&lab, Asked::Run(Box::new(all), true))]);
         assert!(r.complete(), "{:?}", r.warnings);
         assert_eq!(r.exit(true, true), Exit::Ok);
         let json = serde_json::to_value(&r).unwrap();
@@ -1048,7 +1033,7 @@ mod tests {
             RunStatus::Succeeded,
             Some(run(&lab, RunStatus::Succeeded, 5, 1)),
         );
-        let r = report(vec![(lab, Asked::Run(Box::new(one_unread), true))]);
+        let r = report(vec![(&lab, Asked::Run(Box::new(one_unread), true))]);
         assert_eq!(r.summary.connections[0].status, Status::Partial);
         assert_eq!(r.exit(true, false), Exit::Ok);
         assert_eq!(r.exit(true, true), Exit::Incomplete);
@@ -1064,23 +1049,14 @@ mod tests {
             RunStatus::Running,
             Some(run(&lab, RunStatus::Succeeded, 5, 0)),
         );
-        let r = report(vec![(
-            lab.clone(),
-            Asked::Run(Box::new(finishing.clone()), true),
-        )]);
+        let r = report(vec![(&lab, Asked::Run(Box::new(finishing.clone()), true))]);
         assert_eq!(r.summary.connections[0].status, Status::Pending);
         assert_eq!(r.exit(true, true), Exit::Unfinished);
-        let r = report(vec![(
-            lab.clone(),
-            Asked::Run(Box::new(finishing.clone()), false),
-        )]);
+        let r = report(vec![(&lab, Asked::Run(Box::new(finishing.clone()), false))]);
         assert_eq!(r.exit(false, false), Exit::Ok);
 
         let failed = a_sync(&lab, RunStatus::Failed, None);
-        let r = report(vec![(
-            lab.clone(),
-            Asked::Run(Box::new(failed.clone()), true),
-        )]);
+        let r = report(vec![(&lab, Asked::Run(Box::new(failed.clone()), true))]);
         let row = &r.summary.connections[0];
         assert_eq!(
             (row.status, row.run.clone(), row.head_refresh, row.targeted),
@@ -1089,7 +1065,7 @@ mod tests {
         assert_eq!(r.exit(true, false), Exit::Failed);
 
         let r = report(vec![(
-            lab.clone(),
+            &lab,
             Asked::Unavailable(
                 Box::new(finishing.clone()),
                 "the API answered 502".into(),
@@ -1120,7 +1096,7 @@ mod tests {
         let refresh = run(&lab, RunStatus::Succeeded, 5, 0);
         let hrf = refresh.id;
         let done = a_sync(&lab, RunStatus::Succeeded, Some(refresh));
-        let r = report(vec![(lab, Asked::Run(Box::new(done.clone()), true))]);
+        let r = report(vec![(&lab, Asked::Run(Box::new(done.clone()), true))]);
         let row = &r.summary.connections[0];
         assert_eq!(row.run.as_deref(), Some(done.id.to_string().as_str()));
         assert_eq!(row.head_refresh, Some(hrf));
@@ -1131,7 +1107,7 @@ mod tests {
     fn a_refused_sync_is_a_failed_row() {
         let lab = conn("lab", ForgeKind::Github);
         let r = report(vec![(
-            lab,
+            &lab,
             Asked::<Sync>::Refused("a reconcile of \"lab\" is already running".into()),
         )]);
         assert!(r.items.is_empty() && !r.complete());
@@ -1159,7 +1135,7 @@ mod tests {
                 reason: "no answer".into(),
                 accepted,
             };
-            let r = report(vec![(lab.clone(), Asked::<Sync>::Uncertain(u()))]);
+            let r = report(vec![(&lab, Asked::<Sync>::Uncertain(u()))]);
             let row = &r.summary.connections[0];
             assert_eq!(row.status, Status::Unavailable);
             assert_eq!(row.submitted, accepted.then_some(true));
@@ -1167,7 +1143,7 @@ mod tests {
             assert!(!r.warnings[0].contains("no sync"), "{:?}", r.warnings);
             assert_eq!(r.exit(true, false), Exit::Failed);
         }
-        let refused = report(vec![(lab, Asked::<Sync>::Refused("409".into()))]);
+        let refused = report(vec![(&lab, Asked::<Sync>::Refused("409".into()))]);
         assert_eq!(refused.summary.connections[0].submitted, Some(false));
     }
 }
