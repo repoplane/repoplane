@@ -13,14 +13,14 @@ hundred.
 
 ## Decision
 
-- **`connection reconcile` records what exists:** id, name, default branch, topics, archived,
-  empty, and the adapter's locator. It reads no HEAD. When the default branch changes, it clears
-  the recorded HEAD and its observation time, because they described another branch.
-- **A head refresh reads HEADs:** `repo refresh-heads`, or `POST /v1/connections/{c}/head-refreshes`
-  with an optional topic/archived filter. It reads the default-branch HEAD of the repositories it
-  targets, which are fixed when it is requested. It records each HEAD with `head_observed_at`
-  and reports *targeted / observed / changed*. A scan will run one on its own targets before
-  deciding which repositories changed.
+- **A reconcile records what exists** (`sync --no-heads`): id, name, default branch, topics,
+  archived, empty, and the adapter's locator. It reads no HEAD. When the default branch changes,
+  it clears the recorded HEAD and its observation time, because they described another branch.
+- **A head refresh reads HEADs:** `POST /v1/connections/{c}/head-refreshes` with an optional
+  selector, or the second step of a sync (`sync`, ADR 0013). It reads the default-branch HEAD of
+  the repositories it targets, which are fixed when it is requested. It records each HEAD with
+  `head_observed_at` and reports *targeted / observed / changed*. A scan will run one on its own
+  targets before deciding which repositories changed.
 - **Each is a Temporal workflow** (ADR 0012), with the same retry and failure handling.
 
 ## Consequences

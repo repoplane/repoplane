@@ -17,7 +17,7 @@ use forgelab::fleet::read_lock;
 use forgelab::forge::GitRemote;
 use forgelab::sandbox::{CommandError, Env, Options, load_config};
 use repoplane_proto::ForgeKind;
-use repoplane_proto::api::{HeadRefresh, Reconcile, Repository};
+use repoplane_proto::api::{HeadRefresh, Reconcile, Repository, Sync};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use testcontainers::core::wait::HttpWaitStrategy;
@@ -735,6 +735,22 @@ impl Stack {
             .with_context(|| format!("decode: {raw}{}", String::from_utf8_lossy(&out.stderr)))
     }
 
+    /// Runs the CLI, whatever its exit status: the status, stdout and stderr, as they are.
+    pub async fn cli_raw(&self, args: &[&str]) -> anyhow::Result<(Option<i32>, String, String)> {
+        let out = Command::new(self.bin.join("repoplane"))
+            .args(args)
+            .env("REPOPLANE_CONFIG", "/nonexistent/repoplane-e2e.yaml")
+            .env("REPOPLANE_API_URL", &self.api_url)
+            .env("REPOPLANE_TOKEN", &self.api_token)
+            .output()
+            .await?;
+        Ok((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ))
+    }
+
     /// Runs the CLI with JSON output, whatever its exit status: the status, the decoded
     /// stdout, and the stderr.
     pub async fn cli_exit<T: DeserializeOwned>(
@@ -777,29 +793,28 @@ impl Stack {
         serde_json::from_str(&body).with_context(|| format!("decode: {body}"))
     }
 
+    /// `sync --no-heads`: a reconcile, waited for.
     pub async fn reconcile(&self, connection: &str) -> anyhow::Result<Reconcile> {
-        self.cli_json(&["sync", connection, "--timeout", "20m"])
-            .await
+        self.cli_json::<Report<Reconcile>>(&["sync", connection, "--no-heads", "--timeout", "20m"])
+            .await?
+            .one()
     }
 
-    /// Reads HEADs of a connection's repositories (all, or those `filter` selects) and waits.
+    /// `sync`: reconciles, then reads HEADs of a connection's repositories (all, or those
+    /// `filter` selects) and waits; the sync's head refresh.
     pub async fn refresh_heads(
         &self,
         connection: &str,
         filter: &[&str],
     ) -> anyhow::Result<HeadRefresh> {
-        let mut args = vec![
-            "repo",
-            "refresh-heads",
-            "--connection",
-            connection,
-            "--timeout",
-            "20m",
-        ];
+        let mut args = vec!["sync", connection, "--timeout", "20m"];
         args.extend(filter);
-        let mut runs = self.cli_json::<Report<HeadRefresh>>(&args).await?.items;
-        anyhow::ensure!(runs.len() == 1, "want one refresh, got {}", runs.len());
-        let r = runs.remove(0);
+        let mut runs = self.cli_json::<Report<Sync>>(&args).await?.items;
+        anyhow::ensure!(runs.len() == 1, "want one sync, got {}", runs.len());
+        let s = runs.remove(0);
+        let r = s
+            .head_refresh
+            .ok_or_else(|| anyhow::anyhow!("sync {} has no head refresh: {:?}", s.id, s.error))?;
         anyhow::ensure!(
             r.status.as_str() == "succeeded",
             "head refresh {}: {:?}",
@@ -814,7 +829,7 @@ impl Stack {
         connection: &str,
         include_inaccessible: bool,
     ) -> anyhow::Result<Vec<Repository>> {
-        let mut args = vec!["repo", "list", "--connection", connection];
+        let mut args = vec!["repo", "list", connection];
         if include_inaccessible {
             args.push("--include-inaccessible");
         }
@@ -822,13 +837,26 @@ impl Stack {
     }
 }
 
-/// What `repo list` and `repo refresh-heads` print with `-o json`: the items, and what they
-/// covered per connection.
+/// What `repo list`, `sync`, `run show` and `run wait` print with `-o json`: the items, and
+/// what they covered per connection.
 #[derive(Debug, serde::Deserialize)]
 pub struct Report<T> {
     pub items: Vec<T>,
     pub summary: Summary,
     pub warnings: Vec<String>,
+}
+
+impl<T> Report<T> {
+    /// The one item of a command about one run, or one connection's.
+    pub fn one(mut self) -> anyhow::Result<T> {
+        anyhow::ensure!(
+            self.items.len() == 1,
+            "want one item, got {}: {:?}",
+            self.items.len(),
+            self.warnings
+        );
+        Ok(self.items.remove(0))
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

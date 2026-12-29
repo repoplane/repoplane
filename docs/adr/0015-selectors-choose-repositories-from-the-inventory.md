@@ -48,10 +48,12 @@ CLI flags (`--topic`, `--name`, `--archived`) build the same value.
 
 ## Consequences
 
-The `topic` and `archived` filters of `repo list` and `repo refresh-heads` become selectors; their
-query parameters and flags keep working. The CLI's own "skipping <connection>: no repository
-topics" line stays for `refresh-heads` across connections, where each connection is its own run
-and the API refuses a topic on a forge without them; `repo list` reports counts instead.
+The `topic` and `archived` filters of `repo list` and of head refreshes become selectors; their
+query parameters and flags keep working. The CLI refuses a selector any connection in scope
+cannot answer (a topic, with an Azure DevOps connection in scope) before it asks anything, exit 2:
+fleets are mostly one forge, and a topic that silently answers for part of the scope reads as
+an answer for all of it. The API still counts such repositories as unknown, for a caller that
+asks it directly.
 
 A leading `*` cannot use an index, so a name selector scans the connection's rows: microseconds at
 a few thousand repositories, not worth an index.

@@ -10,42 +10,26 @@ re-evaluation rather than by counting merged pull requests.
 
 ```console
 $ repoplane connection add forgejo --name lab --org acme-services \
-    --auth token --base-url http://localhost:3000
-
-$ repoplane sync lab --heads
-Sync        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
-Status      succeeded
-Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4 succeeded
-Refresh     hrf_06G9N0A2QPZ3M4X5Y6T7V8W9RS succeeded
-
-Discovered     6
-Recorded       6
-Inaccessible   0
-Targeted       6
-Observed       6
-Changed        6
+    --base-url http://localhost:3000
 
 $ repoplane sync lab
-Reconcile   rec_06G9N084KXVH9BQD3DW01R4TA4
-Status      succeeded
+repoplane: started syn_06G9N0B1C2D3E4F5G6H7J8K9MN (lab)
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            6         6          6          0        syn_06G9N0B1C2D3E4F5G6H7J8K9MN
 
-Discovered     6
-Recorded       0
-Inaccessible   0
+$ repoplane sync lab --topic node
+repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR (lab)
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            0         3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 
-$ repoplane sync lab --heads --topic node
-Sync        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
-Status      succeeded
-Selector    --topic node
-Reconcile   rec_06G9N0C3D4E5F6G7H8J9K0M1NP succeeded
-Refresh     hrf_06G9N0E5F6G7H8J9K0M1NPQRST succeeded
+$ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            0         3          3          0        syn_06G9N0D4E5F6G7H8J9K0M1NPQR
 
-Discovered     6
-Recorded       0
-Inaccessible   0
-Targeted       3
-Observed       3
-Changed        0
+$ repoplane sync lab --no-heads
+repoplane: started rec_06G9N0F6G7H8J9K0M1NPQRSTVW (lab)
+CONNECTION   FORGE     STATUS     DISCOVERED   CHANGED   TARGETED   OBSERVED   UNREAD   RUN
+lab          forgejo   complete   6            —         —          —          —        rec_06G9N0F6G7H8J9K0M1NPQRSTVW
 
 $ repoplane repo list --topic node --archived false
 REPOSITORY                    BRANCH   ARCHIVED   HEAD       TOPICS
@@ -62,33 +46,56 @@ CONNECTION   FORGE     INVENTORY   REPOS   OBSERVED   NEVER READ   OLDEST HEAD
 lab          forgejo   5m          6       6          0            4m
 ```
 
-`repoplane sync` is the everyday command. Like `repo refresh-heads`, it waits for what it starts
-(`--async` prints the run's id and returns):
+## Commands
 
-- **`sync lab`** reconciles: it records *what exists*. *Discovered* is what the forge listed.
-  *Recorded* is what changed in the inventory, so a second run with nothing changed records 0.
-  *Inaccessible* is what a complete listing no longer shows (after a direct lookup confirms it
-  gone); those repositories are marked, never deleted. It reads no HEAD, so it costs one to three
-  requests per organisation on GitHub, GitLab and Azure DevOps.
-- **`sync lab --heads`** reconciles, then reads the HEAD of every repository the reconcile left
-  active, as one run (`syn_…`). With a selector, `sync lab --heads --topic node` is the same
-  one run, reading only the HEADs the selector chooses in the inventory its reconcile recorded.
-  The API checks the selector before anything starts (a topic on Azure DevOps, a name with a
-  `/`), and keeps it with the sync, which requests the refresh itself once the reconcile has
-  succeeded: a sync cut short by `--timeout`, or by a lost terminal, still reads its HEADs, and
-  `run wait syn_…` waits for both. A sync is refused while a reconcile of the connection is
-  running. A selector without `--heads` is refused: a reconcile always lists the whole
-  organisation.
-- **`repo refresh-heads`** reads *what each repository's default branch points at*, for a
-  connection's repositories or only those a selector selects. A scan of the `node` repositories
-  reads their HEADs, not the organisation's. *Changed* counts HEADs that moved. `repo list`
-  shows the last HEAD observed, or `—` until one has been; `--wide` adds how long ago it was
-  read (`never` until it has been). A HEAD the forge will not let a refresh read (a refused
-  token, a disabled Azure DevOps repository) is reported *unread*, and the one already recorded
-  stays, with its age: it is never taken for an empty repository's "no HEAD". A refresh fails
-  for unread HEADs only when the forge refused the token and gave it no HEAD: a missing
-  permission. Repositories the forge refuses whatever the token (disabled) leave it partial,
-  even when they are all it targeted.
+```text
+connection add <forge> --name <name> --org <org> [--base-url <url>] [--queue <queue>] [--no-check]
+connection list
+connection show <connection>
+sync [<connection>] [selector] [--no-heads] [--async] [--timeout 30m] [--require-complete]
+repo list [<connection>] [selector] [--include-inaccessible] [--wide] [--require-complete]
+run show <id>
+run wait <id> [--timeout 30m] [--require-complete]
+status
+```
+
+Every command takes `--context`, `--api-url` and `-o table|json`. A selector is `--topic`
+(repeat for any of several), `--name` and `--archived`.
+
+**`sync`** brings the inventory and the HEADs up to date, and waits for it (`--async` prints
+each run's id and returns). Without a connection it syncs every one, one run per connection,
+under one `--timeout`. It prints a row per connection, its coverage and its run, whether one
+connection or many, as `run show` and `run wait` do; each `started` line on stderr names the
+connection, and each repository a refresh could not read is named there with the forge's reason.
+With `-o json`, the items give each run in full: its children, the selector, every count.
+
+- **`sync lab`** reconciles, then reads the HEAD of every repository the reconcile left active,
+  as one run (`syn_…`). The reconcile records *what exists*: *Discovered* is what the forge
+  listed, *Recorded* what changed in the inventory (0 on a second run with nothing changed),
+  *Inaccessible* what a complete listing no longer shows, after a direct lookup confirms it gone
+  (marked, never deleted). The head refresh records *what each default branch points at*:
+  *Changed* counts HEADs that moved.
+- **`sync lab --topic node`** is the same one run, reading only the HEADs the selector chooses in
+  the inventory its reconcile recorded; the inventory is always reconciled whole. The API checks
+  the selector before anything starts (a topic on Azure DevOps, a name with a `/`), and keeps it
+  with the sync, which requests the refresh itself once the reconcile has succeeded: a sync cut
+  short by `--timeout`, or by a lost terminal, still reads its HEADs, and `run wait syn_…` waits
+  for both. A sync is refused while a reconcile of the connection is running.
+- **`sync lab --no-heads`** only reconciles (`rec_…`): the same table and JSON, with no HEAD
+  counts (`—`, `null`).
+
+**Reading HEADs is the cost.** A reconcile lists the organisation in pages (one request per 50 to
+100 repositories, one per project on Azure DevOps); a head refresh makes one `git ls-remote` per
+repository. On a large GitLab group, a selector or `--no-heads` keeps a sync within the forge's
+git rate limit.
+
+`repo list` shows the last HEAD observed, or `—` until one has been; `--wide` adds how long ago it
+was read (`never` until it has been). A HEAD the forge will not let a refresh read (a refused
+token, a disabled Azure DevOps repository) is reported *unread*, and the one already recorded
+stays, with its age: it is never taken for an empty repository's "no HEAD". A refresh fails for
+unread HEADs only when the forge refused the token and gave it no HEAD: a missing permission.
+Repositories the forge refuses whatever the token (disabled) leave it partial, even when they are
+all it targeted.
 
 **`status`** says how fresh each connection is, and starts nothing: how long ago its inventory
 was reconciled, its active repositories (REPOS), how many have a HEAD observed on their current
@@ -103,72 +110,82 @@ read early in a long refresh is as old as its read. The read time is the worker'
 worker running ahead shows HEADs younger than they are, down to `0s`. A HEAD recorded before
 workers gave their read time ages from when it was recorded.
 
-**Selectors** choose repositories from the inventory, for `repo list`, `repo refresh-heads`
-and `sync --heads` (and later for check rules): `--topic node` (repeat for any of several),
-`--name '*-starter'` (the last path segment, `*` for any characters, no `/`) and
-`--archived false`, combined with AND. A selector a forge cannot answer, such as a topic on
-Azure DevOps, is refused before anything starts when the command names that connection
-(`--connection ado`, or `sync ado`). Across connections, `repo list` leaves the repositories it
-cannot decide neither selected nor ruled out, and says how many and why; `repo refresh-heads`
-skips the connection and reports it `skipped`
+**Selectors** choose repositories from the inventory, for `repo list` and `sync` (and later for
+check rules): `--topic node`, `--name '*-starter'` (the last path segment, `*` for any
+characters, no `/`) and `--archived false`, combined with AND. A malformed selector (a name with
+a `/`, a blank topic) is an invalid argument: exit 2, before any request. A selector a connection
+in scope cannot answer, such as a topic when one of them is on Azure DevOps, is refused too,
+exit 2, before anything starts: there is no partial answer, and in a mixed fleet the command
+names a connection that can (`sync gh --topic node`). Repositories a forge with topics did not
+report topics for are neither selected nor ruled out: they are counted as `unselected`, with the
+reason, and leave the answer `partial`
 ([ADR 0015](docs/adr/0015-selectors-choose-repositories-from-the-inventory.md)).
 
-**Runs** outlive the command that starts them. Each command prints the id of the run it
-started on stderr before it waits, so a wait cut short by `--timeout` (exit 3; the run goes
-on) or by a lost terminal is picked up again with `repoplane run wait <id>`, and
-`repoplane run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`) or sync
-(`syn_…`), as the command that started it shows it: a head refresh or a sync with its
-coverage. A wait exits 0 when the run succeeded and 1 when it failed; with `--require-complete`,
-as the command that started it would have. A command given `--require-complete` names the
-`run wait … --require-complete` that picks it up.
+**Runs** outlive the command that starts them. Each command prints the id of the run it started
+on stderr before it waits (stdout keeps the result, so `-o json` stays one document), so a wait
+cut short by `--timeout` (exit 3; the run goes on) or by a lost terminal is picked up again with
+`repoplane run wait <id>`. `run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`)
+or sync (`syn_…`) as it is now, as the command that started it shows it: its row, and with
+`-o json` its report. `run wait` exits 0 when the run succeeded and 1 when
+it failed; with `--require-complete`, as the command that started it would have. A command given
+`--require-complete` names the `run wait … --require-complete` that picks it up.
+
+**`--timeout` is the most a command spends**: reading the connections, starting the runs and
+reading their status, all under one deadline from when it starts, however many connections, with
+no grace after it. Each connection is started and waited for on its own, so a slow one holds up
+no other. When the deadline comes, the command reports what it last knew: a run still going is
+`pending` (exit 3), and goes on in the API; `repoplane run wait <id>` waits for it again. A
+request to start a run that got no answer by then may have started it: it is `unavailable`,
+`submitted` `null`, never shown as refused. One not sent at all is `unavailable`, `submitted`
+`false`. `--timeout 0s` is refused: `--async` is the way not to wait.
 
 ```console
-$ repoplane sync lab --heads --topic node --async    # returns once the sync is started
-repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR
+$ repoplane sync lab --topic node --async    # returns once the sync is started
+repoplane: started syn_06G9N0D4E5F6G7H8J9K0M1NPQR (lab)
 $ repoplane run show syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # where it is, now
 $ repoplane run wait syn_06G9N0D4E5F6G7H8J9K0M1NPQR    # waits for the reconcile and the refresh
 ```
 
 **Coverage** is reported, never assumed: a run that succeeded is not complete coverage by
-itself. With `-o json`, `repo list`, `repo refresh-heads` and `sync --heads` print
-`{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`, a row
-per connection with its counts and one status. A row's `run` is the id to wait on (the refresh,
-or the sync), and `head_refresh` the refresh whose counts it gives. A sync's row is its
-refresh's once the sync has ended, and `pending` until then; a sync the API refused is a
-`failed` row and no item:
+itself. With `-o json`, `repo list`, `sync` (with or without HEADs), `run show` and `run wait`
+print `{"items": [...], "summary": {"complete": ..., "connections": [...]}, "warnings": [...]}`,
+a row per connection with its counts and one status; the rows of runs have the same fields
+whatever the run, `null` where it read nothing (a reconcile reads no HEAD). A row's `run` is the
+id to wait on, and `head_refresh` the refresh whose HEAD counts it gives. A sync's row is its
+refresh's once the sync has ended, and `pending` until then; a run the API refused is a `failed`
+row and no item:
 
 | Status        | Meaning |
 |---------------|---------|
-| `complete`    | Everything the selector chose, nothing it could not decide; for a refresh, every target's HEAD observed. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
+| `complete`    | Everything the selector chose, nothing it could not decide; for a sync, every target's HEAD observed; for a reconcile, it succeeded. A reconciled inventory that is empty, or a selector that matches nothing, is complete. |
 | `partial`     | Repositories the selector could not decide (`unselected`), or targets whose HEAD the refresh did not observe: `unread` (the forge refused the token) or `unobserved` (read but not recorded: the default branch changed, the repository went inaccessible, or a later read was recorded first). |
-| `skipped`     | A forge without the selector's capability (topics), in a refresh across connections. |
-| `failed`      | The refresh could not be started, or failed (for a sync, its reconcile too). |
-| `pending`     | The refresh has not finished. |
-| `unavailable` | The refresh started, but its status could not be read; the warning gives the `run wait` that picks it up. Or the request to start it got no answer, or a success this CLI cannot read: `submitted` is `null` (it may have started) or `true`, never `false`. |
+| `failed`      | The run could not be started, or failed (for a sync, its reconcile or its refresh). |
+| `pending`     | The run has not finished. |
+| `unavailable` | The run started, but its status could not be read; the warning gives the `run wait` that picks it up. Or the request to start it got no answer, or a success this CLI cannot read: `submitted` is `null` (it may have started) or `true`, never `false`. |
 | `unknown`     | The connection was never reconciled: its inventory is not known. A refresh says so for good when it was asked before the first reconcile. |
 
 A refresh's `targeted` and `unselected` are counted by the API when it is requested, from one
 read of the inventory, and kept with it: `run show` gives the same numbers later, whatever a
 reconcile has changed since. A count nobody knows is `null`, not 0. With no connection at all,
-`complete` is false. The warnings are the lines the command also prints on stderr. A command
+`complete` is false and the command exits 1: nothing was done. The warnings are the lines the
+command also prints on stderr. A command
 whose wait cannot read a run's status still prints the run as it last read it (its row
 `unavailable`), says on stderr which `run wait` picks it up, and exits 1. A row's `submitted`
 says whether the API took the run: `false` when it refused or was never reached, `null` when a
-request was sent and no answer came. A status read is given up 15 s after the wait it asked
-for, and any other request after 90 s. Exit codes, the first that applies:
+request was sent and no answer came. A request outside a `--timeout` is given up after 90 s.
+Exit codes, the first that applies:
 
 | Exit | When |
 |------|------|
-| `1`  | A run failed or could not be started, or its status could not be read. |
+| `1`  | A run failed or could not be started, or its status could not be read; or there is no connection. |
 | `3`  | A run is still going when the wait runs out of `--timeout`. |
 | `1`  | `--require-complete` was given and a row is not `complete`. |
 | `0`  | Otherwise. |
 
-In CI:
+Invalid arguments exit 2. In CI:
 
 ```console
-$ repoplane repo refresh-heads --topic node --require-complete -o json
-$ repoplane sync lab --heads --topic node --require-complete -o json
+$ repoplane sync --topic node --require-complete -o json
 ```
 
 **Versions.** The CLI and the API are released together and must be the same version: the API
@@ -215,8 +232,8 @@ target/debug/repoplane-api serve &
 FORGEJO_TOKEN=… target/debug/repoplane-worker --token localhost=FORGEJO_TOKEN &
 
 target/debug/repoplane connection add forgejo --name lab --org <your-org> \
-  --auth token --base-url http://localhost:3000
-target/debug/repoplane sync lab --heads
+  --base-url http://localhost:3000
+target/debug/repoplane sync lab
 target/debug/repoplane repo list
 target/debug/repoplane status
 ```

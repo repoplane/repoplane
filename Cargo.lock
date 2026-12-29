@@ -3020,6 +3020,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "futures",
  "repoplane-proto",
  "reqwest",
  "serde",
