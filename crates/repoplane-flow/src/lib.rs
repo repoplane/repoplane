@@ -20,12 +20,12 @@ pub use activities::{Control, Forge};
 pub use temporal::{TemporalConfig, TemporalError};
 pub use workflows::{
     CHECK_PICKUP, CHECK_TIMEOUT, CheckConnectionWorkflow, LookupsWorkflow, ReadHeadsWorkflow,
-    ReconcileWorkflow, RefreshHeadsWorkflow, SyncWorkflow,
+    ReconcileWorkflow, RefreshHeadsWorkflow, ScanSliceWorkflow, ScanWorkflow, SyncWorkflow,
 };
 
 use serde::{Deserialize, Serialize};
 
-use repoplane_proto::id::{HeadRefreshId, ReconcileId, SyncId};
+use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
 use repoplane_proto::inventory::{ConnectionSpec, HeadTarget};
 
 /// The task queue of `repoplane-api`'s control worker: workflows and Postgres activities.
@@ -49,6 +49,25 @@ pub struct SyncInput {
     pub sync: SyncId,
     pub reconcile: ReconcileId,
     pub connection: ConnectionSpec,
+}
+
+/// A scan of one connection: its rules and targets were frozen when it was requested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanInput {
+    pub scan: ScanId,
+    pub connection: ConnectionSpec,
+}
+
+/// One slice of a scan's targets, run as a child workflow: every rule of the scan once, and
+/// per target the indices of those that select it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanSliceInput {
+    pub scan: ScanId,
+    pub connection: ConnectionSpec,
+    /// Evaluate every target, whatever results its revision has.
+    pub force: bool,
+    pub checks: Vec<activities::ScanCheck>,
+    pub targets: Vec<activities::ScanTarget>,
 }
 
 /// One slice of a reconcile's lookups by id, run as a child workflow.

@@ -221,6 +221,13 @@ impl Lister for AzureDevops {
         git::heads(FORGE, remotes, &self.git).await
     }
 
+    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
+        match self.remote(&repo.snapshot)? {
+            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
+            None => Ok(crate::Tree::Empty),
+        }
+    }
+
     /// `GET {org}/_apis/git/repositories/{id}`: a repository id is unique across the
     /// organisation's projects. A disabled repository answers that with a 404 as if it were
     /// gone, so a 404 is checked against the organisation's listing, which does hold disabled

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use repoplane_forge::{ForgeError, Head, Listed, Lister, Page};
+use repoplane_forge::{ForgeError, Head, Listed, Lister, Page, Tree};
 use repoplane_proto::ForgeKind;
 use repoplane_proto::inventory::RepoSnapshot;
 
@@ -19,6 +19,8 @@ pub struct Fake {
     unreadable: std::collections::HashSet<String>,
     /// What reading a repository's HEAD finds, when it is not a commit.
     answers: HashMap<String, Head>,
+    /// What fetching a repository's tree finds; a commit with a README otherwise.
+    trees: HashMap<String, Tree>,
 }
 
 impl Fake {
@@ -30,6 +32,7 @@ impl Fake {
             forbidden: Default::default(),
             unreadable: Default::default(),
             answers: HashMap::new(),
+            trees: HashMap::new(),
         }
     }
 
@@ -39,13 +42,19 @@ impl Fake {
         self
     }
 
-    /// Makes the forge refuse the token `id`'s HEAD, and only that one.
     /// Makes reading `id`'s HEAD find `head`: an empty repository, a missing branch, none.
     pub fn answering(mut self, id: &str, head: Head) -> Fake {
         self.answers.insert(id.to_string(), head);
         self
     }
 
+    /// Makes fetching `id`'s tree find `tree`.
+    pub fn with_tree(mut self, id: &str, tree: Tree) -> Fake {
+        self.trees.insert(id.to_string(), tree);
+        self
+    }
+
+    /// Makes the forge refuse the token `id`'s HEAD, and only that one.
     pub fn forbidden(mut self, id: &str) -> Fake {
         self.forbidden.insert(id.to_string());
         self
@@ -130,6 +139,25 @@ impl Lister for Fake {
                     .unwrap_or_else(|| Head::At("a".repeat(40)))),
             })
             .collect()
+    }
+
+    async fn tree(&self, repo: &Listed) -> Result<Tree, ForgeError> {
+        let id = &repo.snapshot.external_id;
+        self.asked.lock().unwrap().push(format!("tree {id}"));
+        if self.forbidden.contains(id) {
+            return Err(ForgeError::Status {
+                forge: "fake",
+                class: repoplane_forge::Class::Forbidden,
+                status: 403,
+                method: "git fetch".into(),
+                path: "/".into(),
+                body: "You are not allowed to download code from this project.".into(),
+            });
+        }
+        Ok(self.trees.get(id).cloned().unwrap_or_else(|| Tree::At {
+            commit: "a".repeat(40),
+            entries: vec!["README.md".into()],
+        }))
     }
 
     async fn get(&self, id: &str) -> Result<Option<Listed>, ForgeError> {

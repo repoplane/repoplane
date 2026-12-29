@@ -200,6 +200,13 @@ impl Lister for Github {
         git::heads(FORGE, remotes, &self.git).await
     }
 
+    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
+        match self.remote(&repo.snapshot)? {
+            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
+            None => Ok(crate::Tree::Empty),
+        }
+    }
+
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than
     /// mistaken for a deletion. A repository transferred to another owner is no longer ours,
     /// nor is one the token may no longer see: a 403 that is no rate limit (moved to an

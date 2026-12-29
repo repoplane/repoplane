@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use repoplane_proto::api::{Connection, Repository, Selector};
 use repoplane_proto::rule::{Applied, Check, FileCheck, Rule};
 
-use crate::coverage::Coverage;
+use crate::coverage::{Coverage, RuleCoverage};
 
 const ABSENT: &str = "—";
 
@@ -64,22 +64,21 @@ pub fn repositories(items: &[Repository], wide: Option<DateTime<Utc>>) -> String
             if let Some(now) = wide {
                 row.insert(4, age(r.head_read_at, now));
             }
+            if let Some(c) = &r.check {
+                row.insert(4, c.verdict.as_str().into());
+            }
             row
         })
         .collect();
-    let header: &[&str] = if wide.is_some() {
-        &[
-            "REPOSITORY",
-            "BRANCH",
-            "ARCHIVED",
-            "HEAD",
-            "HEAD AGE",
-            "TOPICS",
-        ]
-    } else {
-        &["REPOSITORY", "BRANCH", "ARCHIVED", "HEAD", "TOPICS"]
-    };
-    table(header, &rows)
+    let mut header = vec!["REPOSITORY", "BRANCH", "ARCHIVED", "HEAD"];
+    if items.iter().any(|r| r.check.is_some()) {
+        header.push("VERDICT");
+    }
+    if wide.is_some() {
+        header.push("HEAD AGE");
+    }
+    header.push("TOPICS");
+    table(&header, &rows)
 }
 
 /// How long ago, in its largest whole unit: `45s`, `12m`, `3h`, `9d`; `never` when it never
@@ -300,6 +299,61 @@ pub fn rule(r: &Rule) -> String {
         .collect()
 }
 
+/// What `check` prints, and `run show`/`run wait` of a scan: a row per rule and connection.
+/// COVERAGE is passes and fails over what the rule selected; COMPLIANT, passes over those.
+///
+/// ```text
+/// RULE        CONNECTION  STATUS    SELECTED  PASS  FAIL  ERROR  INCOMPLETE  EVALUATED  CACHED  COVERAGE  COMPLIANT  RUN
+/// codeowners  lab         partial   80        72    5     1      2           10         67      77/80     72/77      scn_…
+/// ```
+pub fn checks(rows: &[RuleCoverage]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let covered = r.pass.zip(r.fail).map(|(p, f)| p + f);
+            vec![
+                r.rule.clone().unwrap_or_else(|| ABSENT.into()),
+                r.connection.clone(),
+                r.status.as_str().into(),
+                count(r.selected),
+                count(r.pass),
+                count(r.fail),
+                count(r.error),
+                count(r.incomplete),
+                count(r.evaluated),
+                count(r.cached),
+                match (covered, r.selected) {
+                    (Some(c), Some(s)) => format!("{c}/{s}"),
+                    _ => ABSENT.into(),
+                },
+                match (r.pass, covered) {
+                    (Some(p), Some(c)) => format!("{p}/{c}"),
+                    _ => ABSENT.into(),
+                },
+                r.run.clone().unwrap_or_else(|| ABSENT.into()),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "RULE",
+            "CONNECTION",
+            "STATUS",
+            "SELECTED",
+            "PASS",
+            "FAIL",
+            "ERROR",
+            "INCOMPLETE",
+            "EVALUATED",
+            "CACHED",
+            "COVERAGE",
+            "COMPLIANT",
+            "RUN",
+        ],
+        &rows,
+    )
+}
+
 /// A number, or `—` when it is not known.
 fn count(n: Option<i64>) -> String {
     n.map_or(ABSENT.into(), |n| n.to_string())
@@ -403,6 +457,7 @@ mod tests {
             status: RepositoryStatus::Active,
             first_seen_at: Utc::now(),
             last_seen_at: Utc::now(),
+            check: None,
         }
     }
 

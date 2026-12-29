@@ -235,6 +235,13 @@ impl Lister for Gitlab {
         git::heads(FORGE, remotes, &self.git).await
     }
 
+    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
+        match self.remote(&repo.snapshot)? {
+            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
+            None => Ok(crate::Tree::Empty),
+        }
+    }
+
     /// `GET /projects/{id}`: by id, so a rename or a move between subgroups is followed. A
     /// project moved out of the group, or scheduled for deletion, is no longer in the fleet.
     async fn get(&self, external_id: &str) -> Result<Option<Listed>, ForgeError> {

@@ -96,6 +96,7 @@ Campaigns will need all of this: waiting for merges, waves, pausing.
 |---|---|
 | `ReconcileWorkflow` (`sync --no-heads`, and a sync's first step) | `start_reconcile` → `list_page` for the first page → `record_page`. If that page said how many pages there are, every other page is scheduled at once; otherwise they are walked one by one. Pages are recorded one after another either way. Then `unseen` → `LookupsWorkflow` children of at most 1,000 ids, all at once, each looking up every id at once and recording the ones still there → `finish_reconcile`, which marks the rest inaccessible. Marking happens only after the whole listing and the lookups succeeded (ADR 0005). |
 | `RefreshHeadsWorkflow` (a sync's second step, or `POST /v1/connections/{c}/head-refreshes`) | Started only when there are targets: a refresh with none is recorded succeeded when it is requested. `start_refresh` (targets fixed at request) → `ReadHeadsWorkflow` children of at most 1,000 targets, all at once, each with one `read_head` per target at once, then `record_heads` (target-scoped, branch-guarded, each target counted once) → `finish_refresh` |
+| `ScanWorkflow` (`check`, or `POST /v1/connections/{c}/scans`) | Started only when a rule selected something: the rules' versions and each rule's targets are frozen when the scan is requested. `start_scan` → `ScanSliceWorkflow` children of at most 1,000 repositories, all at once, each: `read_head` per repository at once → `plan_scan` (records each observation, reuses the results its revision already has) → `evaluate` per repository left (a depth-1 fetch and `ls-tree`, on the worker; verdicts and evidence only) → `record_scan` → `finish_scan` |
 | `SyncWorkflow` (`sync`) | `start_sync` → `ReconcileWorkflow` → `sync_heads` → `RefreshHeadsWorkflow` (when there is a HEAD to read) → `finish_sync`. The API checks the optional selector and stores it with the sync before starting it; `sync_heads` requests the refresh once, choosing from the inventory the reconcile just recorded (every active repository without a selector). Each child runs under its own run id. A failing step fails the sync with the step's reason (ADR 0013). |
 
 Workflows size no batches for speed. They schedule every page, lookup and HEAD read at once,
@@ -248,7 +249,8 @@ claim.
 
 A UUIDv7 written as a type prefix and 26 characters of Crockford base32, such as
 `rec_06G9N084KXVH9BQD3DW01R4TA4`. It says what it names, sorts by creation, and cannot be
-misread (no `I`, `L`, `O` or `U`). The prefixes are `org_`, `con_`, `rep_`, `rec_` and `hrf_`. A
+misread (no `I`, `L`, `O` or `U`). The prefixes are `org_`, `con_`, `rep_`, `rec_`, `hrf_`, `syn_`,
+`scn_`, `rul_` and `rlv_` (a rule's version). A
 run's id is also its Temporal workflow id.
 
 ## Secrets

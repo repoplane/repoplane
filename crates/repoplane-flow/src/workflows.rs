@@ -20,12 +20,13 @@ use temporalio_workflow::{RetryPolicy, WorkflowTermination, join_all};
 use repoplane_proto::inventory::ConnectionSpec;
 
 use crate::activities::{
-    Control, FORGE_ATTEMPTS, FORGE_HEARTBEAT_TIMEOUT, Forge, ListPage, Lookup, ReadHead,
-    ReconcileFailed, RecordHeads, RecordPage, RefreshFailed, SyncFailed,
+    Control, Evaluate, FORGE_ATTEMPTS, FORGE_HEARTBEAT_TIMEOUT, Forge, ListPage, Lookup,
+    Observation, PlanScan, ReadHead, ReconcileFailed, RecordHeads, RecordPage, RecordScan,
+    RefreshFailed, ScanFailed, SyncFailed, TargetResult,
 };
 use crate::{
     CONTROL_QUEUE, CheckInput, CheckOutcome, LookupsInput, ReadHeadsInput, ReconcileInput,
-    RefreshHeadsInput, SyncInput, workflow_id,
+    RefreshHeadsInput, ScanInput, ScanSliceInput, SyncInput, workflow_id,
 };
 
 // No batch sizes for speed: a workflow schedules its pages, lookups and HEAD reads at once, and
@@ -577,6 +578,164 @@ async fn sync(ctx: &mut WorkflowContext<SyncWorkflow>, input: &SyncInput) -> Res
     }
     ctx.execute_activity(Control::finish_sync, input.sync, control())
         .await?;
+    Ok(())
+}
+
+/// `check`: evaluates rules against one connection's repositories at their default-branch HEAD
+/// (docs/design/check-rules.md). The rules' versions and each rule's targets were frozen when
+/// the scan was requested; the targets go to child workflows of at most [`SLICE`] each, which
+/// all run at once and each observe, plan, evaluate and record their own.
+#[workflow]
+#[derive(Default)]
+pub struct ScanWorkflow;
+
+#[workflow_methods]
+impl ScanWorkflow {
+    #[run(name = "scan")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, input: ScanInput) -> WorkflowResult<()> {
+        match scan(ctx, &input).await {
+            Ok(()) => Ok(()),
+            Err(Stop::Failed(message)) => {
+                let _ = ctx
+                    .execute_activity(
+                        Control::fail_scan,
+                        ScanFailed {
+                            scan: input.scan,
+                            message: message.clone(),
+                        },
+                        control(),
+                    )
+                    .await;
+                Err(fail(message))
+            }
+        }
+    }
+}
+
+async fn scan(ctx: &mut WorkflowContext<ScanWorkflow>, input: &ScanInput) -> Result<(), Stop> {
+    let c = &input.connection;
+    let (force, plan) = ctx
+        .execute_activity(Control::start_scan, input.scan, control())
+        .await?;
+    let slices = plan.targets.chunks(SLICE).enumerate().map(|(k, targets)| {
+        ctx.start_child_workflow(
+            ScanSliceWorkflow::run,
+            ScanSliceInput {
+                scan: input.scan,
+                connection: c.clone(),
+                force,
+                checks: plan.checks.clone(),
+                targets: targets.to_vec(),
+            },
+            ChildWorkflowOptions::workflow_id(format!("{}-slice-{}", input.scan, k + 1)),
+        )
+    });
+    let mut running = Vec::new();
+    for started in join_all(slices).await {
+        running.push(started?.result());
+    }
+    for done in join_all(running).await {
+        done?;
+    }
+    ctx.execute_activity(Control::finish_scan, input.scan, control())
+        .await?;
+    Ok(())
+}
+
+/// One slice of a scan (at most [`SLICE`] targets): every HEAD read at once; then, of what
+/// was read, the rules with no result at that revision evaluated, every repository at once,
+/// and what they found recorded. The parent records the failure if it fails.
+#[workflow]
+#[derive(Default)]
+pub struct ScanSliceWorkflow;
+
+#[workflow_methods]
+impl ScanSliceWorkflow {
+    #[run(name = "scan-slice")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, input: ScanSliceInput) -> WorkflowResult<()> {
+        scan_slice(ctx, input)
+            .await
+            .map_err(|Stop::Failed(m)| fail(m))
+    }
+}
+
+async fn scan_slice(
+    ctx: &mut WorkflowContext<ScanSliceWorkflow>,
+    input: ScanSliceInput,
+) -> Result<(), Stop> {
+    let c = &input.connection;
+    let versions: Vec<_> = input.checks.iter().map(|k| k.version).collect();
+    let reads = join_all(input.targets.iter().map(|t| {
+        ctx.execute_activity(
+            Forge::read_head,
+            ReadHead {
+                connection: c.clone(),
+                target: repoplane_proto::inventory::HeadTarget {
+                    repo: t.repo.clone(),
+                },
+            },
+            forge(c),
+        )
+    }))
+    .await;
+    let mut observations = Vec::with_capacity(reads.len());
+    for (t, read) in input.targets.iter().zip(reads) {
+        observations.push(Observation {
+            external_id: t.repo.external_id.clone(),
+            rules: t.rules.clone(),
+            head: read?,
+        });
+    }
+    let todos = ctx
+        .execute_activity(
+            Control::plan_scan,
+            PlanScan {
+                scan: input.scan,
+                force: input.force,
+                checks: versions.clone(),
+                targets: observations,
+            },
+            control(),
+        )
+        .await?;
+    let evaluations = join_all(todos.iter().map(|todo| {
+        let target = &input.targets[todo.target as usize];
+        ctx.execute_activity(
+            Forge::evaluate,
+            Evaluate {
+                connection: c.clone(),
+                repo: target.repo.clone(),
+                observed: todo.revision.clone(),
+                checks: todo
+                    .rules
+                    .iter()
+                    .map(|&r| (r, input.checks[r as usize].clone()))
+                    .collect(),
+            },
+            forge(c),
+        )
+    }))
+    .await;
+    let mut results = Vec::with_capacity(evaluations.len());
+    for (todo, evaluated) in todos.iter().zip(evaluations) {
+        results.push(TargetResult {
+            external_id: input.targets[todo.target as usize].repo.external_id.clone(),
+            observed: todo.revision.clone(),
+            evaluated: evaluated?,
+        });
+    }
+    if !results.is_empty() {
+        ctx.execute_activity(
+            Control::record_scan,
+            RecordScan {
+                scan: input.scan,
+                checks: versions,
+                results,
+            },
+            control(),
+        )
+        .await?;
+    }
     Ok(())
 }
 

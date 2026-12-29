@@ -1,0 +1,424 @@
+//! Scans: check rules evaluated against one connection's repositories at their default-branch
+//! HEAD (docs/design/check-rules.md). What a scan reports, per rule, and what a check finds in
+//! a tree. A verdict carries evidence, never content: a reason code and a path the tree holds,
+//! never a file's bytes, which may be a secret.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::ForgeKind;
+use crate::api::RunStatus;
+use crate::id::{ConnectionId, RuleId, RuleVersionId, ScanId};
+use crate::rule::{Check, FileCheck};
+
+/// The most rules one scan evaluates.
+pub const MAX_RULES: usize = 100;
+
+/// How many targets a scan names per rule, of those that did not pass.
+pub const FINDINGS_SHOWN: usize = 20;
+
+/// The revision of an empty repository: a confirmed absence of commits, evaluated as the
+/// empty tree. A result's revision is a commit id or this, never nothing.
+pub const EMPTY: &str = "empty";
+
+/// `POST /v1/connections/{connection}/scans`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RequestScan {
+    /// The rules to evaluate, by name or id; every rule when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// Evaluate every target again, whatever results its revision already has.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// What became of one rule on one repository in one scan.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    Fail,
+    /// The check could not be evaluated (a fetch that timed out): never kept as a result,
+    /// evaluated again by the next scan.
+    Error,
+    /// The forge would not let the token read the repository.
+    Unread,
+    /// The repository has refs, but not the default branch the inventory recorded.
+    MissingBranch,
+    /// No such repository on the forge, or one the token cannot see.
+    Inaccessible,
+    /// The branch moved between reading its HEAD and fetching it: what was fetched was
+    /// evaluated and kept, but this scan did not check the HEAD it observed.
+    Superseded,
+    /// The scan never reached it: it failed, or has not got there yet.
+    Unchecked,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Pass => "pass",
+            Outcome::Fail => "fail",
+            Outcome::Error => "error",
+            Outcome::Unread => "unread",
+            Outcome::MissingBranch => "missing_branch",
+            Outcome::Inaccessible => "inaccessible",
+            Outcome::Superseded => "superseded",
+            Outcome::Unchecked => "unchecked",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Outcome, String> {
+        Ok(match s {
+            "pass" => Outcome::Pass,
+            "fail" => Outcome::Fail,
+            "error" => Outcome::Error,
+            "unread" => Outcome::Unread,
+            "missing_branch" => Outcome::MissingBranch,
+            "inaccessible" => Outcome::Inaccessible,
+            "superseded" => Outcome::Superseded,
+            "unchecked" => Outcome::Unchecked,
+            _ => return Err(format!("unknown outcome {s:?}")),
+        })
+    }
+
+    /// A pass or a fail: the only outcomes that are results, and that cover a target.
+    pub fn is_result(self) -> bool {
+        matches!(self, Outcome::Pass | Outcome::Fail)
+    }
+}
+
+/// What a check found in one tree: an outcome (pass, fail or error), a reason code, and the
+/// path it is about, one the tree holds or the rule names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Verdict {
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Reason codes. The CLI says them in words; nothing else describes a verdict.
+pub mod reason {
+    /// `file: exists`: none of the paths is in the tree, no entry matches the glob.
+    pub const NOT_FOUND: &str = "not_found";
+    /// `file: absent`: the path is in the tree.
+    pub const FOUND: &str = "found";
+    /// The fetch took longer than the worker allows.
+    pub const FETCH_TIMEOUT: &str = "fetch_timeout";
+    /// A check of an evaluator version this worker does not implement.
+    pub const EVALUATOR_UNSUPPORTED: &str = "evaluator_unsupported";
+}
+
+/// Evaluates a check against the entries of a tree (every file and directory, by its path from
+/// the root). One of `path` there, or an entry the glob matches, is what `exists` wants and
+/// `absent` does not; the evidence is the first such path.
+pub fn evaluate(check: &Check, entries: &[String]) -> Verdict {
+    let hit = match &check.glob {
+        Some(g) => entries.iter().find(|e| glob_match(g, e)).cloned(),
+        None => check.path.iter().find(|p| entries.contains(p)).cloned(),
+    };
+    let (outcome, reason) = match (check.file, &hit) {
+        (FileCheck::Exists, Some(_)) | (FileCheck::Absent, None) => (Outcome::Pass, None),
+        (FileCheck::Exists, None) => (Outcome::Fail, Some(reason::NOT_FOUND)),
+        (FileCheck::Absent, Some(_)) => (Outcome::Fail, Some(reason::FOUND)),
+    };
+    Verdict {
+        outcome,
+        reason: reason.map(str::to_string),
+        path: hit,
+    }
+}
+
+/// Whether `path` matches `pattern`, segment by segment: `**` is any number of directories,
+/// none included; in a segment, `*` is any run of characters and `?` one; everything else is
+/// itself. So `**/.env` matches `.env` and `a/b/.env`, and `*.pem` only at the root.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let p: Vec<&str> = pattern.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    segments(&p, &s)
+}
+
+fn segments(p: &[&str], s: &[&str]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some((&"**", rest)) => (0..=s.len()).any(|k| segments(rest, &s[k..])),
+        Some((first, rest)) => match s.split_first() {
+            Some((seg, srest)) => {
+                segment(first.as_bytes(), seg.as_bytes()) && segments(rest, srest)
+            }
+            None => false,
+        },
+    }
+}
+
+fn segment(p: &[u8], s: &[u8]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some((b'*', rest)) => (0..=s.len()).any(|k| segment(rest, &s[k..])),
+        Some((b'?', rest)) => !s.is_empty() && segment(rest, &s[1..]),
+        Some((c, rest)) => s.first() == Some(c) && segment(rest, &s[1..]),
+    }
+}
+
+/// `GET /v1/scans/{id}`: a scan of one connection, with what it found per rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Scan {
+    pub id: ScanId,
+    pub connection_id: ConnectionId,
+    pub connection_name: String,
+    pub forge: ForgeKind,
+    pub status: RunStatus,
+    pub force: bool,
+    /// Whether the connection had been reconciled when the scan was requested: a scan of an
+    /// unknown inventory selected nothing, which is not complete.
+    pub inventory_known: bool,
+    /// Per rule, in name order, frozen when the scan was requested.
+    pub rules: Vec<ScanRule>,
+    pub error: Option<String>,
+    pub requested_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// One rule's counts in a scan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScanRule {
+    pub rule: String,
+    pub rule_id: RuleId,
+    /// The version the scan evaluated, whatever the rule has become since.
+    pub version: RuleVersionId,
+    /// The repositories the rule's selector chose.
+    pub selected: i64,
+    /// Repositories its selector could not decide: a topic on a forge without topics.
+    pub unselected: i64,
+    pub unselected_reason: Option<String>,
+    pub pass: i64,
+    pub fail: i64,
+    pub error: i64,
+    /// Selected, but with no pass, fail or error: unread, missing branch, inaccessible,
+    /// superseded, or not reached.
+    pub incomplete: i64,
+    /// Passes and fails this scan evaluated, and those it reused from an earlier one.
+    pub evaluated: i64,
+    pub cached: i64,
+    /// Targets that did not pass, by repository name, at most [`FINDINGS_SHOWN`].
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Finding {
+    pub full_name: String,
+    pub outcome: Outcome,
+    pub reason: Option<String>,
+    pub path: Option<String>,
+}
+
+/// A repository's current verdict on a rule, from the latest finished scan that selected it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckVerdict {
+    Pass,
+    Fail,
+    Error,
+    /// A pass or a fail no longer about the repository as it is: its HEAD has been seen to
+    /// move since, or the rule has a newer version.
+    Stale,
+    /// No finished scan reached it.
+    Unchecked,
+    /// The latest scan could not read it (whatever an earlier one found).
+    Unread,
+}
+
+impl CheckVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckVerdict::Pass => "pass",
+            CheckVerdict::Fail => "fail",
+            CheckVerdict::Error => "error",
+            CheckVerdict::Stale => "stale",
+            CheckVerdict::Unchecked => "unchecked",
+            CheckVerdict::Unread => "unread",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<CheckVerdict, String> {
+        Ok(match s {
+            "pass" => CheckVerdict::Pass,
+            "fail" => CheckVerdict::Fail,
+            "error" => CheckVerdict::Error,
+            "stale" => CheckVerdict::Stale,
+            "unchecked" => CheckVerdict::Unchecked,
+            "unread" => CheckVerdict::Unread,
+            _ => {
+                return Err(format!(
+                    "{s:?}: want pass, fail, error, stale, unchecked or unread"
+                ));
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RepoCheck {
+    pub rule: String,
+    pub verdict: CheckVerdict,
+    /// What the scan found: its outcome's reason code, or why it could not read.
+    pub reason: Option<String>,
+    pub path: Option<String>,
+    /// The scan the verdict is from; `None` when unchecked.
+    pub scan: Option<ScanId>,
+    /// The revision checked: a commit id, or `empty`.
+    pub revision: Option<String>,
+}
+
+/// What crosses a scan's activity boundaries: rule versions as frozen, targets, observations,
+/// and verdicts. Recorded in workflow history, so evidence only: never a file's content.
+pub mod work {
+    use serde::{Deserialize, Serialize};
+
+    use super::Verdict;
+    use crate::id::{RuleVersionId, ScanId};
+    use crate::inventory::{ObservedHead, RepoSnapshot};
+    use crate::rule::Check;
+
+    /// A rule version a scan evaluates, as frozen: never "the current rule".
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ScanCheck {
+        pub version: RuleVersionId,
+        pub evaluator_version: i32,
+        pub check: Check,
+    }
+
+    /// A repository a scan checks, and the rules (indices into the scan's checks) that select it.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ScanTarget {
+        pub repo: RepoSnapshot,
+        pub rules: Vec<u16>,
+    }
+
+    /// What `start_scan` hands the workflow: every rule once, and the targets.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct ScanPlan {
+        pub checks: Vec<ScanCheck>,
+        pub targets: Vec<ScanTarget>,
+    }
+
+    /// What evaluating found: the revision evaluated, and a verdict per rule. With no revision,
+    /// the tree could not be fetched, and every verdict says why (unread, missing branch,
+    /// inaccessible, or an error).
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Evaluated {
+        pub revision: Option<String>,
+        pub verdicts: Vec<(u16, Verdict)>,
+    }
+
+    /// A slice's observations, for `plan_scan`: per target, its HEAD as read now.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PlanScan {
+        pub scan: ScanId,
+        pub force: bool,
+        pub checks: Vec<RuleVersionId>,
+        pub targets: Vec<Observation>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Observation {
+        pub external_id: String,
+        pub rules: Vec<u16>,
+        pub head: ObservedHead,
+    }
+
+    /// A target to evaluate: its index in the slice, the rules with no result at its revision,
+    /// and the revision.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Todo {
+        pub target: u32,
+        pub rules: Vec<u16>,
+        pub revision: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RecordScan {
+        pub scan: ScanId,
+        pub checks: Vec<RuleVersionId>,
+        pub results: Vec<TargetResult>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct TargetResult {
+        pub external_id: String,
+        /// The revision the scan observed; an evaluated one that differs is superseded.
+        pub observed: String,
+        pub evaluated: Evaluated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn globs_match_by_segment() {
+        assert!(glob_match("**/.env", ".env"));
+        assert!(glob_match("**/.env", "a/b/.env"));
+        assert!(!glob_match("**/.env", "a/.envrc"));
+        assert!(glob_match("*.pem", "key.pem"));
+        assert!(!glob_match("*.pem", "certs/key.pem"));
+        assert!(glob_match("certs/**", "certs/a/b.pem"));
+        assert!(glob_match("src/*/mod.rs", "src/a/mod.rs"));
+        assert!(!glob_match("src/*/mod.rs", "src/a/b/mod.rs"));
+        assert!(glob_match("file?.txt", "file1.txt"));
+        assert!(!glob_match("file?.txt", "file10.txt"));
+        assert!(glob_match("**", "anything/at/all"));
+    }
+
+    #[test]
+    fn a_file_check_reads_the_tree() {
+        let tree = entries(&[
+            "README.md",
+            "src",
+            "src/.env",
+            ".github",
+            ".github/CODEOWNERS",
+        ]);
+        let exists = |path: &[&str]| Check {
+            file: FileCheck::Exists,
+            path: entries(path),
+            glob: None,
+        };
+        let v = evaluate(&exists(&["CODEOWNERS", ".github/CODEOWNERS"]), &tree);
+        assert_eq!(v.outcome, Outcome::Pass);
+        assert_eq!(v.path.as_deref(), Some(".github/CODEOWNERS"));
+        let v = evaluate(&exists(&["CODEOWNERS"]), &tree);
+        assert_eq!(
+            (v.outcome, v.reason.as_deref(), v.path),
+            (Outcome::Fail, Some(reason::NOT_FOUND), None)
+        );
+        // A directory is an entry too.
+        assert_eq!(evaluate(&exists(&["src"]), &tree).outcome, Outcome::Pass);
+
+        let absent = Check {
+            file: FileCheck::Absent,
+            path: vec![],
+            glob: Some("**/.env".into()),
+        };
+        let v = evaluate(&absent, &tree);
+        assert_eq!(
+            (v.outcome, v.reason.as_deref(), v.path.as_deref()),
+            (Outcome::Fail, Some(reason::FOUND), Some("src/.env"))
+        );
+        // The empty tree: nothing exists, everything is absent.
+        assert_eq!(evaluate(&absent, &[]).outcome, Outcome::Pass);
+        assert_eq!(
+            evaluate(&exists(&["README.md"]), &[]).outcome,
+            Outcome::Fail
+        );
+    }
+}

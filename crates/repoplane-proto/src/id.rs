@@ -35,6 +35,7 @@ kinds! {
     Syn => "syn",
     Rul => "rul",
     Rlv => "rlv",
+    Scn => "scn",
 }
 
 pub type OrgId = Id<Org>;
@@ -45,6 +46,7 @@ pub type HeadRefreshId = Id<Hrf>;
 pub type SyncId = Id<Syn>;
 pub type RuleId = Id<Rul>;
 pub type RuleVersionId = Id<Rlv>;
+pub type ScanId = Id<Scn>;
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy, PartialOrd, Ord)]
 pub struct Id<K: Kind> {

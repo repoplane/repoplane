@@ -16,7 +16,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use repoplane_flow::{
     CheckConnectionWorkflow, LookupsWorkflow, ReadHeadsWorkflow, ReconcileWorkflow,
-    RefreshHeadsWorkflow, SyncWorkflow,
+    RefreshHeadsWorkflow, ScanSliceWorkflow, ScanWorkflow, SyncWorkflow,
 };
 use repoplane_store::Store;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
@@ -82,6 +82,8 @@ async fn main() -> anyhow::Result<()> {
                     .register_workflow::<LookupsWorkflow>()?
                     .register_workflow::<ReadHeadsWorkflow>()?
                     .register_workflow::<SyncWorkflow>()?
+                    .register_workflow::<ScanWorkflow>()?
+                    .register_workflow::<ScanSliceWorkflow>()?
                     .register_workflow::<CheckConnectionWorkflow>()?
                     .register_activities(control::ControlActivities {
                         store: store.clone(),

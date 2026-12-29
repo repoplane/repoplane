@@ -25,7 +25,7 @@ use repoplane_proto::{Caps, ForgeKind};
 use tokio_util::sync::CancellationToken;
 
 pub use error::{Class, ForgeError};
-pub use git::Head;
+pub use git::{Head, Tree};
 pub use http::{ReqwestTransport, ScriptedTransport, Transport};
 pub use token::Token;
 
@@ -66,6 +66,10 @@ pub trait Lister: Send + Sync {
     /// repository at all; an error is what could not be told (a disabled Azure DevOps
     /// repository is [`ForgeError::Unreadable`]).
     async fn heads(&self, repos: &[Listed]) -> Vec<Result<Head, ForgeError>>;
+
+    /// The tree at the tip of the repository's default branch, fetched over git: what a file
+    /// check reads. A repository that names no default branch is the empty tree.
+    async fn tree(&self, repo: &Listed) -> Result<Tree, ForgeError>;
 
     /// Looks one repository up by the forge's own id, outside the listing. `None` when the
     /// forge says it is gone, or it now belongs to another organisation.
@@ -239,6 +243,9 @@ mod tests {
         }
         async fn heads(&self, _: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
             Vec::new()
+        }
+        async fn tree(&self, _: &Listed) -> Result<crate::Tree, ForgeError> {
+            Ok(crate::Tree::Empty)
         }
         async fn get(&self, _: &str) -> Result<Option<Listed>, ForgeError> {
             Ok(None)

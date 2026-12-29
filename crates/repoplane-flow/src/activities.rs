@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
 use temporalio_sdk::activities::ActivityError;
 
-use repoplane_proto::id::{HeadRefreshId, ReconcileId, SyncId};
+use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
 use repoplane_proto::inventory::{
     ConnectionSpec, HeadTarget, ObservedHead, RepoSnapshot, SyncHeads, UnseenRepo,
+};
+pub use repoplane_proto::scan::work::{
+    Evaluated, Observation, PlanScan, RecordScan, ScanCheck, ScanPlan, ScanTarget, TargetResult,
+    Todo,
 };
 
 // --- forge activities: on the connection's queue, in repoplane-worker --------------------------
@@ -62,6 +66,17 @@ pub struct ReadHead {
     pub target: HeadTarget,
 }
 
+/// Evaluate checks against a repository's default branch, expected at `observed` (a commit
+/// id, or `empty`, which is evaluated as the empty tree without fetching).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evaluate {
+    pub connection: ConnectionSpec,
+    pub repo: RepoSnapshot,
+    pub observed: String,
+    /// The rule index each check is for, and the check.
+    pub checks: Vec<(u16, ScanCheck)>,
+}
+
 pub struct Forge;
 
 #[activity_definitions]
@@ -81,6 +96,13 @@ impl Forge {
     /// The target's default-branch HEAD, naming the branch it was read from.
     #[activity]
     pub fn read_head(input: ReadHead) -> Result<ObservedHead, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Fetches the default branch's tree and evaluates the checks against it. Only verdicts
+    /// and their evidence come back: never a file's content, never git's own words.
+    #[activity]
+    pub fn evaluate(input: Evaluate) -> Result<Evaluated, ActivityError> {
         unimplemented!()
     }
 }
@@ -114,6 +136,12 @@ pub struct RefreshFailed {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncFailed {
     pub sync: SyncId,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanFailed {
+    pub scan: ScanId,
     pub message: String,
 }
 
@@ -192,6 +220,36 @@ impl Control {
 
     #[activity]
     pub fn fail_sync(input: SyncFailed) -> Result<(), ActivityError> {
+        unimplemented!()
+    }
+
+    /// Marks the scan running and returns its frozen rules and targets.
+    #[activity]
+    pub fn start_scan(input: ScanId) -> Result<(bool, ScanPlan), ActivityError> {
+        unimplemented!()
+    }
+
+    /// Records each target's observation, reuses the results its revision already has, and
+    /// returns what is left to evaluate.
+    #[activity]
+    pub fn plan_scan(input: PlanScan) -> Result<Vec<Todo>, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Records verdicts: results on their unique key, targets on theirs, so a repeat changes
+    /// nothing.
+    #[activity]
+    pub fn record_scan(input: RecordScan) -> Result<(), ActivityError> {
+        unimplemented!()
+    }
+
+    #[activity]
+    pub fn finish_scan(input: ScanId) -> Result<(), ActivityError> {
+        unimplemented!()
+    }
+
+    #[activity]
+    pub fn fail_scan(input: ScanFailed) -> Result<(), ActivityError> {
         unimplemented!()
     }
 }

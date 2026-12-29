@@ -297,6 +297,26 @@ Still open:
 3. **Deterministic errors**: cache "does not parse" at a revision if re-fetching it every scan
    costs too much.
 
+## As built (first slice)
+
+Where the first slice differs from the text above, and why:
+
+- **Targets are frozen when the scan is requested**, not when it starts, as a head refresh's
+  are: the scan's counts exist from its first answer, and `unchecked` is simply a target no
+  step reached. `start_scan` hands the workflow what was frozen.
+- **`POST /v1/connections/{connection}/scans`** (`{ rules: [names or ids], force }`), like the
+  other runs, rather than `POST /v1/scans`.
+- **Results are keyed on the check's digest**, not on the rule version: a version that changes
+  only the selector or the description reuses them, as the digest intends.
+- **The table** has STATUS and RUN columns, as every run's table does.
+- **Evidence for a glob** is the first path that matched: a path the tree holds, never content.
+- **`stale`** compares with a HEAD only when one is recorded; a superseded target reads
+  `unread` in `repo list`, as every target this scan could not check does.
+- **Not yet:** a scan does not record the HEADs it observes through the refresh path; a fetch
+  has a timeout (120 s, then `error: fetch_timeout`) but no byte budget, since a file check reads
+  no blob; and `start_scan` returns every target at once, so a scan has the head refresh's limit
+  of about 6,600 targets until slices read their own.
+
 ## Proposed first slice
 
 Three branches, each merged before the next starts, so each is reviewed on its own:

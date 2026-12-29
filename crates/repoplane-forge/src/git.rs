@@ -83,6 +83,141 @@ pub enum Head {
     Gone,
 }
 
+/// One fetch may take this long; then the check is an error, evaluated again next scan, not
+/// a failure retried for half an hour.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What fetching a repository's default branch found: its tree, or what stood in the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tree {
+    /// The branch's commit, and every entry of its tree (files and directories), by path.
+    At {
+        commit: String,
+        entries: Vec<String>,
+    },
+    /// The repository has no commit, or names no default branch: the empty tree.
+    Empty,
+    /// The repository is there, the branch is not.
+    MissingBranch,
+    /// No such repository, or one the token cannot see.
+    Gone,
+    /// The fetch took longer than [`FETCH_TIMEOUT`].
+    TimedOut,
+}
+
+/// The tree at the tip of `branch` on `url`: fetched at depth 1 into a scratch bare repository
+/// that is deleted after, and listed with `ls-tree`. Nothing is checked out, and no file is
+/// read: a file check needs the entries only.
+pub async fn fetch_tree(
+    forge: &'static str,
+    remote: &Remote,
+    auth: Option<&GitAuth>,
+) -> Result<Tree, ForgeError> {
+    let scratch = tempfile::Builder::new()
+        .prefix("repoplane-fetch-")
+        .tempdir()
+        .map_err(|e| ForgeError::Config(format!("a scratch directory: {e}")))?;
+    let dir = scratch.path();
+    let refname = format!("refs/heads/{}", remote.branch);
+    let scrub = |s: &str| match auth {
+        Some(a) => a.token.scrub(s),
+        None => s.to_string(),
+    };
+    let path = remote.url.path().to_string();
+    let run = |args: Vec<String>| {
+        let mut cmd = Command::new("git");
+        cmd.env_clear()
+            .envs(env(&remote.url, auth))
+            .current_dir(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    };
+    let out = run(vec![
+        "init".into(),
+        "--bare".into(),
+        "--quiet".into(),
+        ".".into(),
+    ])
+    .output()
+    .await
+    .map_err(|e| ForgeError::Config(format!("cannot run git (is it installed?): {e}")))?;
+    if !out.status.success() {
+        return Err(ForgeError::Config(format!(
+            "git init: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let fetch = run(vec![
+        "fetch".into(),
+        "--quiet".into(),
+        "--depth=1".into(),
+        "--no-tags".into(),
+        remote.url.to_string(),
+        refname.clone(),
+    ])
+    .output();
+    let out = match tokio::time::timeout(FETCH_TIMEOUT, fetch).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return Err(ForgeError::Config(format!(
+                "cannot run git (is it installed?): {e}"
+            )));
+        }
+        Err(_) => return Ok(Tree::TimedOut),
+    };
+    if !out.status.success() {
+        let stderr = scrub(String::from_utf8_lossy(&out.stderr).trim());
+        if stderr.contains("couldn't find remote ref") {
+            // No such branch: an empty repository has none either. ls-remote tells them apart.
+            return match ls_remote(forge, remote, auth).await? {
+                Head::Empty => Ok(Tree::Empty),
+                Head::Gone => Ok(Tree::Gone),
+                _ => Ok(Tree::MissingBranch),
+            };
+        }
+        return match classify(forge, path, &stderr)? {
+            Head::Gone => Ok(Tree::Gone),
+            _ => Err(transient(forge, remote.url.path().to_string(), &stderr)),
+        };
+    }
+    let rev = run(vec!["rev-parse".into(), "FETCH_HEAD".into()])
+        .output()
+        .await;
+    let commit = match rev {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => {
+            return Err(ForgeError::protocol(
+                forge,
+                "git rev-parse FETCH_HEAD failed",
+            ));
+        }
+    };
+    let commit = crate::commit_id(forge, &commit)?;
+    let listed = run(vec![
+        "ls-tree".into(),
+        "-r".into(),
+        "-t".into(),
+        "-z".into(),
+        "--name-only".into(),
+        commit.clone(),
+    ])
+    .output()
+    .await
+    .map_err(|e| ForgeError::Config(format!("cannot run git: {e}")))?;
+    if !listed.status.success() {
+        return Err(ForgeError::protocol(forge, "git ls-tree failed"));
+    }
+    let entries = listed
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| String::from_utf8_lossy(e).into_owned())
+        .collect();
+    Ok(Tree::At { commit, entries })
+}
+
 /// The tip of `branch` on `url`, or what stood in the way.
 pub async fn ls_remote(
     forge: &'static str,
@@ -399,6 +534,40 @@ mod tests {
             url: url.clone(),
             branch: branch.into(),
         }
+    }
+
+    /// A fetch lists the whole tree at the branch's tip, directories included; a branch the
+    /// repository does not have, an empty repository and none are told apart.
+    #[tokio::test]
+    async fn a_fetch_lists_the_tree_at_the_tip() {
+        let (dir, url, sha) = repository();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join(".github")).unwrap();
+        std::fs::write(work.join(".github/CODEOWNERS"), "* @a\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "owners"]);
+        git(&work, &["push", "-q", "../bare.git", "main"]);
+        let Tree::At { commit, entries } = fetch_tree("t", &at(&url, "main"), None).await.unwrap()
+        else {
+            panic!("a tree")
+        };
+        assert_ne!(commit, sha, "the tip, not the first commit");
+        assert_eq!(entries, [".github", ".github/CODEOWNERS", "README.md"]);
+        assert_eq!(
+            fetch_tree("t", &at(&url, "trunk"), None).await.unwrap(),
+            Tree::MissingBranch
+        );
+        git(dir.path(), &["init", "-q", "--bare", "empty.git"]);
+        let empty = url::Url::from_file_path(dir.path().join("empty.git")).unwrap();
+        assert_eq!(
+            fetch_tree("t", &at(&empty, "main"), None).await.unwrap(),
+            Tree::Empty
+        );
+        let none = url::Url::from_file_path(dir.path().join("none.git")).unwrap();
+        assert_eq!(
+            fetch_tree("t", &at(&none, "main"), None).await.unwrap(),
+            Tree::Gone
+        );
     }
 
     /// The branch found is its commit; a branch the repository no longer has is missing, and

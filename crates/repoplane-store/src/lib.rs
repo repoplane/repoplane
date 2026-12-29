@@ -24,6 +24,7 @@ mod heads;
 mod repos;
 mod rules;
 mod runs;
+mod scans;
 mod syncs;
 
 use chrono::{DateTime, Utc};

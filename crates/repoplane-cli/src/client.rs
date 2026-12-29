@@ -7,6 +7,7 @@ use repoplane_proto::api::{
     RepositoryList, Selector, Sync,
 };
 use repoplane_proto::rule::{AppliedRules, ApplyRules, Rule, RuleList};
+use repoplane_proto::scan::{CheckVerdict, RequestScan, Scan};
 use serde::de::DeserializeOwned;
 
 use crate::context::Context;
@@ -82,6 +83,8 @@ pub struct RepoQuery {
     pub select: Selector,
     pub include_inaccessible: bool,
     pub cursor: Option<String>,
+    pub rule: Option<String>,
+    pub verdict: Option<CheckVerdict>,
 }
 
 impl RepoQuery {
@@ -103,6 +106,12 @@ impl RepoQuery {
         }
         if let Some(c) = &self.cursor {
             p.push(("cursor", c.clone()));
+        }
+        if let Some(r) = &self.rule {
+            p.push(("rule", r.clone()));
+        }
+        if let Some(v) = self.verdict {
+            p.push(("verdict", v.as_str().into()));
         }
         p
     }
@@ -154,6 +163,21 @@ impl Client {
     pub async fn delete_rule(&self, key: &str) -> anyhow::Result<AppliedRules> {
         self.send(self.http.delete(self.url(&format!("/rules/{}", seg(key)))))
             .await
+    }
+
+    pub async fn scan(&self, key: &str, req: &RequestScan) -> anyhow::Result<Scan> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/connections/{}/scans", seg(key))))
+                .json(req),
+        )
+        .await
+    }
+
+    /// The scan's state; with `wait`, held by the API until it ends or the wait is up.
+    pub async fn scan_status(&self, id: &str, wait: Option<Duration>) -> anyhow::Result<Scan> {
+        let req = self.http.get(self.url(&format!("/scans/{}", seg(id))));
+        self.send(self.status_read(req, wait)).await
     }
 
     pub async fn reconcile(&self, key: &str) -> anyhow::Result<Reconcile> {

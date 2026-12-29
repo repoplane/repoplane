@@ -172,6 +172,13 @@ impl Lister for Forgejo {
         git::heads(FORGE, remotes, &self.git).await
     }
 
+    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
+        match self.remote(&repo.snapshot)? {
+            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
+            None => Ok(crate::Tree::Empty),
+        }
+    }
+
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than
     /// mistaken for a deletion.
     async fn get(&self, external_id: &str) -> Result<Option<Listed>, ForgeError> {

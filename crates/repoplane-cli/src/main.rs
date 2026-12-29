@@ -17,7 +17,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
 use repoplane_proto::ForgeKind;
 use repoplane_proto::api::{AuthMode, Connection, CreateConnection, RunStatus, Selector};
-use repoplane_proto::id::{self, Hrf, Rec, Syn};
+use repoplane_proto::id::{self, Hrf, Rec, Scn, Syn};
+use repoplane_proto::scan::{CheckVerdict, RequestScan, Scan};
 
 use repoplane_proto::rule::{ApplyRules, RuleSpec};
 
@@ -67,6 +68,48 @@ enum Command {
     /// How fresh each connection is: inventory age, active repositories, HEADs observed,
     /// HEADs never read and the oldest HEAD's age. Reads only; starts nothing.
     Status,
+    /// Check the rules against the repositories, and wait for it.
+    ///
+    /// `check` scans every connection with every rule: one scan per connection (scn_…), each
+    /// rule's repositories chosen by its selector from the inventory, and each repository
+    /// checked at its default-branch HEAD, read now. A revision already checked by a rule is
+    /// not checked again (--force does). A rule whose selector a connection cannot answer (a
+    /// topic on Azure DevOps) is not refused: what it could not decide is counted, and leaves
+    /// the rule incomplete.
+    ///
+    /// A row per rule and connection: how many repositories it selected, passed, failed, could
+    /// not check (ERROR) or did not reach (INCOMPLETE: unread, a missing branch, gone, moved
+    /// while it ran), how many it evaluated and how many it reused, its COVERAGE (pass or fail
+    /// over selected) and how many of those are COMPLIANT. Each failure is named on stderr.
+    ///
+    /// Exits 0 when every scan succeeded, 1 when one failed or there is no connection, 3 when
+    /// --timeout ran out first (the scans go on: `repoplane run wait <id>`), and, after those,
+    /// 4 under --fail-on-violation when a rule failed somewhere.
+    Check {
+        /// One connection, by name or id; every connection without it.
+        connection: Option<String>,
+        /// Only this rule, by name or id; repeat for several. Every rule without it.
+        #[arg(long = "rule")]
+        rules: Vec<String>,
+        /// Check every repository again, whatever its revision was already checked against.
+        #[arg(long)]
+        force: bool,
+        /// Print each scan's id and return without waiting; `repoplane run wait <id>` waits.
+        #[arg(long = "async", id = "detach")]
+        detach: bool,
+        /// The most the command spends: reading the connections, starting the scans and
+        /// waiting for them, all under one deadline. Scans it started go on after it.
+        #[arg(long, default_value = "30m", value_parser = parse_timeout)]
+        timeout: Duration,
+        /// Exit 1 unless every rule is complete on every connection: every repository it
+        /// selected passed or failed, and its selector decided every repository.
+        #[arg(long, conflicts_with = "detach")]
+        require_complete: bool,
+        /// Exit 4 when a rule failed on a repository (after the other exits: a failed scan is
+        /// 1, a timeout 3).
+        #[arg(long, conflicts_with = "detach")]
+        fail_on_violation: bool,
+    },
     /// Bring the inventory and the HEADs up to date, and wait for it.
     ///
     /// `sync` reconciles every connection (lists the organisation and records what exists),
@@ -230,6 +273,14 @@ enum RepoCmd {
         /// Add HEAD AGE: how long ago each HEAD was observed (`never` when it was not).
         #[arg(long)]
         wide: bool,
+        /// Add VERDICT: each repository's current verdict on this rule, from the latest scan
+        /// that checked it (`stale` when its HEAD or the rule has changed since).
+        #[arg(long)]
+        rule: Option<String>,
+        /// Only repositories with this verdict on --rule: pass, fail, error, stale, unchecked
+        /// or unread.
+        #[arg(long, requires = "rule", value_parser = CheckVerdict::parse)]
+        verdict: Option<CheckVerdict>,
         /// Exit 1 unless the listing is complete: every connection reconciled, and no repository
         /// the selector could not decide. The JSON `summary` says which, per connection.
         #[arg(long)]
@@ -284,6 +335,9 @@ enum RunCmd {
         /// Exit 1 unless the run is complete, as the command that started it would have.
         #[arg(long)]
         require_complete: bool,
+        /// For a scan: exit 4 when a rule failed on a repository, as `check` would have.
+        #[arg(long)]
+        fail_on_violation: bool,
     },
 }
 
@@ -293,6 +347,7 @@ enum RunKind {
     Reconcile,
     HeadRefresh,
     Sync,
+    Scan,
 }
 
 impl RunKind {
@@ -303,8 +358,10 @@ impl RunKind {
             Ok(RunKind::HeadRefresh)
         } else if id::looks_like::<Syn>(id) {
             Ok(RunKind::Sync)
+        } else if id::looks_like::<Scn>(id) {
+            Ok(RunKind::Scan)
         } else {
-            anyhow::bail!("{id:?} is not a run id: want rec_…, hrf_… or syn_…")
+            anyhow::bail!("{id:?} is not a run id: want rec_…, hrf_…, syn_… or scn_…")
         }
     }
 }
@@ -427,7 +484,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // One deadline for the whole command, from now: --timeout bounds the command, not
             // each request or each run.
             let deadline = Deadline::after(timeout);
-            let resume = resume.strict(require_complete);
+            let resume = resume.strict(Strict {
+                complete: require_complete,
+                violations: false,
+            });
             let read = async {
                 anyhow::Ok(match connection {
                     Some(c) => vec![api.connection(&c).await?],
@@ -485,22 +545,68 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print(out, render::applied(&a.items), &a)?;
         }
         Command::Run(RunCmd::Show { id }) => {
-            return show_run(&api, out, &resume, &id, None, false).await;
+            return show_run(&api, out, &resume, &id, None, Strict::default()).await;
         }
         Command::Run(RunCmd::Wait {
             id,
             timeout,
             require_complete,
+            fail_on_violation,
         }) => {
             let deadline = Deadline::after(timeout);
-            let resume = resume.strict(require_complete);
-            return show_run(&api, out, &resume, &id, Some(deadline), require_complete).await;
+            let strict = Strict {
+                complete: require_complete,
+                violations: fail_on_violation,
+            };
+            let resume = resume.strict(strict);
+            return show_run(&api, out, &resume, &id, Some(deadline), strict).await;
+        }
+        Command::Check {
+            connection,
+            rules,
+            force,
+            detach,
+            timeout,
+            require_complete,
+            fail_on_violation,
+        } => {
+            let wait = !detach;
+            let deadline = Deadline::after(timeout);
+            let strict = Strict {
+                complete: require_complete,
+                violations: fail_on_violation,
+            };
+            let resume = resume.strict(strict);
+            let read = async {
+                anyhow::Ok(match connection {
+                    Some(c) => vec![api.connection(&c).await?],
+                    None => api.connections().await?.items,
+                })
+            };
+            let connections = deadline
+                .within(read)
+                .await
+                .context("--timeout ran out before the connections were read")??;
+            let api = &api;
+            let req = &RequestScan { rules, force };
+            let asked = run_all(
+                connections,
+                wait,
+                deadline,
+                &resume,
+                |c| async move { api.scan(&c.id.to_string(), req).await },
+                |id, w| async move { api.scan_status(&id, w).await },
+            )
+            .await;
+            return report_checks(out, asked, wait, strict);
         }
         Command::Repo(RepoCmd::List {
             connection,
             select,
             include_inaccessible,
             wide,
+            rule,
+            verdict,
             require_complete,
         }) => {
             let covered = match &connection {
@@ -515,6 +621,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 connection,
                 select,
                 include_inaccessible,
+                rule,
+                verdict,
                 ..RepoQuery::default()
             };
             let mut items = Vec::new();
@@ -628,22 +736,61 @@ async fn show_run(
     resume: &Resume,
     id: &str,
     wait: Option<Deadline>,
-    require_complete: bool,
+    strict: Strict,
 ) -> anyhow::Result<ExitCode> {
     match RunKind::of(id)? {
         RunKind::Reconcile => {
             let ask = |w| api.reconcile_status(id, w);
-            show(out, resume, id, wait, require_complete, ask).await
+            show(out, resume, id, wait, ask, |a, w| {
+                report_runs(out, a, w, strict.complete)
+            })
+            .await
         }
         RunKind::HeadRefresh => {
             let ask = |w| api.head_refresh_status(id, w);
-            show(out, resume, id, wait, require_complete, ask).await
+            show(out, resume, id, wait, ask, |a, w| {
+                report_runs(out, a, w, strict.complete)
+            })
+            .await
         }
         RunKind::Sync => {
             let ask = |w| api.sync_status(id, w);
-            show(out, resume, id, wait, require_complete, ask).await
+            show(out, resume, id, wait, ask, |a, w| {
+                report_runs(out, a, w, strict.complete)
+            })
+            .await
+        }
+        RunKind::Scan => {
+            let ask = |w| api.scan_status(id, w);
+            let checks = |asked, waited| report_checks(out, asked, waited, strict);
+            show(out, resume, id, wait, ask, checks).await
         }
     }
+}
+
+/// What a command asked of its exit beyond success: --require-complete and
+/// --fail-on-violation.
+#[derive(Debug, Clone, Copy, Default)]
+struct Strict {
+    complete: bool,
+    violations: bool,
+}
+
+/// Prints what scans covered, a row per rule and connection, and exits as `check` does.
+fn report_checks(
+    out: Output,
+    asked: Vec<(Who, Asked<Scan>)>,
+    waited: bool,
+    strict: Strict,
+) -> anyhow::Result<ExitCode> {
+    let report = coverage::checks(asked);
+    warn(&report.warnings);
+    print(out, render::checks(&report.summary.connections), &report)?;
+    Ok(exit(report.exit_check(
+        waited,
+        strict.complete,
+        strict.violations,
+    )))
 }
 
 /// `show_run` of one kind of run: the run names its connection, so nothing else is asked.
@@ -652,8 +799,8 @@ async fn show<R, F, Fut>(
     resume: &Resume,
     id: &str,
     wait: Option<Deadline>,
-    require_complete: bool,
     ask: F,
+    report: impl FnOnce(Vec<(Who, Asked<R>)>, bool) -> anyhow::Result<ExitCode>,
 ) -> anyhow::Result<ExitCode>
 where
     R: Covered + serde::Serialize,
@@ -689,7 +836,7 @@ where
         None => Asked::Run(Box::new(r), waited),
         Some(e) => Asked::Unavailable(Box::new(r), format!("{e:#}"), resume.command(id)),
     };
-    report_runs(out, vec![(c, a)], waited, require_complete)
+    report(vec![(c, a)], waited)
 }
 
 /// The run's state now, or, given a deadline, once it ends or the deadline passes. A first
@@ -813,8 +960,9 @@ where
 #[derive(Clone)]
 struct Resume {
     prefix: String,
-    /// The command asked for --require-complete: so does the one that picks it up.
-    strict: bool,
+    /// The command asked for --require-complete or --fail-on-violation: so does the one that
+    /// picks it up.
+    strict: Strict,
 }
 
 impl Resume {
@@ -834,12 +982,12 @@ impl Resume {
         }
         Resume {
             prefix,
-            strict: false,
+            strict: Strict::default(),
         }
     }
 
-    /// The same, for a command given --require-complete or not.
-    fn strict(&self, strict: bool) -> Resume {
+    /// The same, for a command given --require-complete or --fail-on-violation, or not.
+    fn strict(&self, strict: Strict) -> Resume {
         Resume {
             strict,
             ..self.clone()
@@ -847,12 +995,14 @@ impl Resume {
     }
 
     fn command(&self, id: &str) -> String {
-        let strict = if self.strict {
-            " --require-complete"
-        } else {
-            ""
-        };
-        format!("{} run wait {}{strict}", self.prefix, shell_quote(id))
+        let mut flags = String::new();
+        if self.strict.complete {
+            flags.push_str(" --require-complete");
+        }
+        if self.strict.violations {
+            flags.push_str(" --fail-on-violation");
+        }
+        format!("{} run wait {}{flags}", self.prefix, shell_quote(id))
     }
 }
 
@@ -905,6 +1055,9 @@ fn warn(warnings: &[String]) {
 fn exit(e: coverage::Exit) -> ExitCode {
     if e == coverage::Exit::Incomplete {
         eprintln!("repoplane: --require-complete: not complete (see above, or the JSON summary)");
+    }
+    if e == coverage::Exit::Violation {
+        eprintln!("repoplane: --fail-on-violation: a rule failed (see above, or the JSON summary)");
     }
     ExitCode::from(e.code())
 }
@@ -1035,14 +1188,77 @@ mod tests {
         assert_eq!(r, RunStatus::Succeeded);
     }
 
-    /// A command given --require-complete says to pick it up with it.
+    /// A command given --require-complete or --fail-on-violation says to pick it up with them.
     #[test]
     fn a_strict_command_resumes_strict() {
         let r = Resume::new(None, None);
         assert_eq!(r.command("syn_x"), "repoplane run wait syn_x");
+        let complete = Strict {
+            complete: true,
+            violations: false,
+        };
         assert_eq!(
-            r.strict(true).command("syn_x"),
+            r.strict(complete).command("syn_x"),
             "repoplane run wait syn_x --require-complete"
+        );
+        let both = Strict {
+            complete: true,
+            violations: true,
+        };
+        assert_eq!(
+            r.strict(both).command("scn_x"),
+            "repoplane run wait scn_x --require-complete --fail-on-violation"
+        );
+    }
+
+    #[test]
+    fn check_parses() {
+        let cli = Cli::try_parse_from([
+            "repoplane",
+            "check",
+            "lab",
+            "--rule",
+            "a",
+            "--rule",
+            "b",
+            "--force",
+            "--fail-on-violation",
+        ])
+        .unwrap();
+        let Command::Check {
+            connection,
+            rules,
+            force,
+            fail_on_violation,
+            ..
+        } = cli.command
+        else {
+            panic!("check")
+        };
+        assert_eq!(connection.as_deref(), Some("lab"));
+        assert_eq!(rules, ["a", "b"]);
+        assert!(force && fail_on_violation);
+        // Nothing waited for cannot be judged.
+        assert!(
+            Cli::try_parse_from(["repoplane", "check", "--async", "--fail-on-violation"]).is_err()
+        );
+        // A verdict is on one rule.
+        assert!(Cli::try_parse_from(["repoplane", "repo", "list", "--verdict", "fail"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "repoplane",
+                "repo",
+                "list",
+                "--rule",
+                "a",
+                "--verdict",
+                "maybe"
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            RunKind::of("scn_06G9N0F6G7H8J9K0M1NPQRSTVW").unwrap(),
+            RunKind::Scan
         );
     }
 

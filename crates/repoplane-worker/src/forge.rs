@@ -7,9 +7,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use repoplane_flow::activities::{ListPage, ListedPage, Lookup, MAX_RATE_LIMIT_WAIT, ReadHead};
-use repoplane_forge::{ForgeError, Head, Listed, Lister, Transport};
+use repoplane_flow::activities::{
+    Evaluate, Evaluated, ListPage, ListedPage, Lookup, MAX_RATE_LIMIT_WAIT, ReadHead, ScanCheck,
+};
+use repoplane_forge::{ForgeError, Head, Listed, Lister, Transport, Tree};
 use repoplane_proto::inventory::{ConnectionSpec, ObservedHead, RepoSnapshot, UnreadKind};
+use repoplane_proto::rule::EVALUATOR_VERSION;
+use repoplane_proto::scan::{EMPTY, Outcome, Verdict, reason};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -139,6 +143,22 @@ impl ForgeActivities {
         })
         .await
     }
+
+    #[activity(definition = repoplane_flow::activities::forge_defs::Evaluate)]
+    pub async fn evaluate(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: Evaluate,
+    ) -> Result<Evaluated, ActivityError> {
+        let cancel = CancellationToken::new();
+        let lister = self.lister(&input.connection, cancel.clone())?;
+        alive(&ctx, &cancel, async {
+            evaluate(lister.as_ref(), input.repo, &input.observed, &input.checks)
+                .await
+                .map_err(failure)
+        })
+        .await
+    }
 }
 
 pub async fn list_page(
@@ -205,6 +225,79 @@ pub async fn read_head(
         unread,
         unread_kind,
         read_at: Some(chrono::Utc::now()),
+    })
+}
+
+/// Evaluates checks against the repository's default branch: an `empty` revision is the empty
+/// tree, without fetching; otherwise the branch is fetched, and what was fetched is what the
+/// verdicts are about. When it cannot be fetched, every check says why, with no revision: a
+/// repository the forge will not let the token read (or no longer has, or whose branch is
+/// gone) is a verdict, never a failed scan. Only verdicts leave: no content, no git output.
+pub async fn evaluate(
+    lister: &dyn Lister,
+    repo: RepoSnapshot,
+    observed: &str,
+    checks: &[(u16, ScanCheck)],
+) -> Result<Evaluated, ForgeError> {
+    let all = |outcome: Outcome, why: String| Evaluated {
+        revision: None,
+        verdicts: checks
+            .iter()
+            .map(|(i, _)| {
+                let v = Verdict {
+                    outcome,
+                    reason: Some(why.clone()),
+                    path: None,
+                };
+                (*i, v)
+            })
+            .collect(),
+    };
+    let branch = repo.default_branch.clone().unwrap_or_default();
+    let (revision, entries) = if observed == EMPTY {
+        (EMPTY.to_string(), Vec::new())
+    } else {
+        match lister.tree(&Listed { snapshot: repo }).await {
+            Ok(Tree::At { commit, entries }) => (commit, entries),
+            Ok(Tree::Empty) => (EMPTY.to_string(), Vec::new()),
+            Ok(Tree::MissingBranch) => {
+                let why = format!("the default branch {branch} is not on the forge");
+                return Ok(all(Outcome::MissingBranch, why));
+            }
+            Ok(Tree::Gone) => {
+                let why = "the forge has no such repository, or the token cannot see it";
+                return Ok(all(Outcome::Inaccessible, why.into()));
+            }
+            Ok(Tree::TimedOut) => {
+                return Ok(all(Outcome::Error, reason::FETCH_TIMEOUT.into()));
+            }
+            Err(e @ ForgeError::Unreadable { .. }) => {
+                return Ok(all(Outcome::Unread, e.to_string()));
+            }
+            Err(e) if e.refuses_the_repository() => {
+                return Ok(all(Outcome::Unread, e.to_string()));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let verdicts = checks
+        .iter()
+        .map(|(i, c)| {
+            let v = if c.evaluator_version == EVALUATOR_VERSION {
+                repoplane_proto::scan::evaluate(&c.check, &entries)
+            } else {
+                Verdict {
+                    outcome: Outcome::Error,
+                    reason: Some(reason::EVALUATOR_UNSUPPORTED.into()),
+                    path: None,
+                }
+            };
+            (*i, v)
+        })
+        .collect();
+    Ok(Evaluated {
+        revision: Some(revision),
+        verdicts,
     })
 }
 
@@ -322,6 +415,74 @@ mod tests {
         let gone = read_head(&fake, listed("3", "c").snapshot).await.unwrap();
         assert_eq!(gone.unread_kind, UnreadKind::Gone);
         assert!(gone.unread.is_some());
+    }
+
+    fn exists(path: &str, evaluator_version: i32) -> ScanCheck {
+        ScanCheck {
+            version: repoplane_proto::id::RuleVersionId::new(),
+            evaluator_version,
+            check: repoplane_proto::rule::Check {
+                file: repoplane_proto::rule::FileCheck::Exists,
+                path: vec![path.into()],
+                glob: None,
+            },
+        }
+    }
+
+    /// A check reads the tree fetched at the tip; an empty repository is the empty tree and is
+    /// not fetched; a check of an evaluator version this worker does not know is an error, not
+    /// a guess; a repository the token may not read is unread, with no revision.
+    #[tokio::test]
+    async fn evaluating_fetches_only_what_has_commits() {
+        let fake = Fake::new(HashMap::new())
+            .with_tree(
+                "1",
+                Tree::At {
+                    commit: "b".repeat(40),
+                    entries: vec!["README.md".into(), "src".into()],
+                },
+            )
+            .forbidden("3");
+        let checks = [
+            (0, exists("README.md", 1)),
+            (1, exists("CODEOWNERS", 1)),
+            (2, exists("README.md", 99)),
+        ];
+        let e = evaluate(&fake, listed("1", "a").snapshot, &"b".repeat(40), &checks)
+            .await
+            .unwrap();
+        assert_eq!(e.revision.as_deref(), Some("b".repeat(40).as_str()));
+        let outcomes: Vec<_> = e.verdicts.iter().map(|(i, v)| (*i, v.outcome)).collect();
+        assert_eq!(
+            outcomes,
+            [(0, Outcome::Pass), (1, Outcome::Fail), (2, Outcome::Error)]
+        );
+        assert_eq!(
+            e.verdicts[2].1.reason.as_deref(),
+            Some(reason::EVALUATOR_UNSUPPORTED)
+        );
+
+        let e = evaluate(&fake, listed("2", "b").snapshot, EMPTY, &checks[..1])
+            .await
+            .unwrap();
+        assert_eq!(e.revision.as_deref(), Some(EMPTY));
+        assert_eq!(e.verdicts[0].1.outcome, Outcome::Fail);
+        assert!(
+            !fake.asked().contains(&"tree 2".to_string()),
+            "{:?}",
+            fake.asked()
+        );
+
+        let e = evaluate(
+            &fake,
+            listed("3", "c").snapshot,
+            &"c".repeat(40),
+            &checks[..1],
+        )
+        .await
+        .unwrap();
+        assert_eq!(e.revision, None);
+        assert_eq!(e.verdicts[0].1.outcome, Outcome::Unread);
     }
 
     /// A repository the forge refuses every read of (disabled) is unread too: never an
