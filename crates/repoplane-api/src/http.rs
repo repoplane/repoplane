@@ -635,7 +635,7 @@ async fn get_head_refresh(
     }
 }
 
-/// `sync --heads`: a reconcile, then a head refresh of every active repository, or of those the
+/// `sync`: a reconcile, then a head refresh of every active repository, or of those the
 /// body's selector chooses in the inventory the reconcile recorded. The selector is checked
 /// before anything starts, and kept with the sync, which requests the refresh itself. Its
 /// reconcile is requested here, so a reconcile already in flight on the connection is refused

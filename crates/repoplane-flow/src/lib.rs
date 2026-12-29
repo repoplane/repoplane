@@ -43,7 +43,7 @@ pub struct RefreshHeadsInput {
     pub connection: ConnectionSpec,
 }
 
-/// `sync --heads`: the reconcile it runs first was recorded with it.
+/// `sync`: the reconcile it runs first was recorded with it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncInput {
     pub sync: SyncId,

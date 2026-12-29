@@ -205,7 +205,7 @@ async fn baseline(s: &Suite) -> anyhow::Result<()> {
     let listed = s.stack.repos(&s.connection, false).await?;
     let with_head = listed.iter().filter(|r| r.head.is_some()).count();
     anyhow::ensure!(with_head == 0, "a reconcile recorded {with_head} HEAD(s)");
-    let h = s.stack.refresh_heads(&s.connection, &[]).await?;
+    let h = s.stack.sync_heads(&s.connection, &[]).await?;
     let want = expected(&s.side)?;
     // A disabled repository (Azure DevOps) is unread, never observed.
     let unreadable = unreadable_count(&want);
@@ -338,7 +338,7 @@ async fn resync(s: &Suite) -> anyhow::Result<()> {
         r.status.as_str(),
         r.error
     );
-    s.stack.refresh_heads(&s.connection, &[]).await?;
+    s.stack.sync_heads(&s.connection, &[]).await?;
     let (diffs, _) = compare(
         &expected(&s.side)?,
         &s.stack.repos(&s.connection, false).await?,
@@ -356,7 +356,7 @@ async fn idempotent(s: &Suite) -> anyhow::Result<()> {
         r.recorded,
         r.inaccessible
     );
-    let h = s.stack.refresh_heads(&s.connection, &[]).await?;
+    let h = s.stack.sync_heads(&s.connection, &[]).await?;
     anyhow::ensure!(
         h.changed == 0,
         "a second head refresh changed {}",
@@ -371,7 +371,7 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
     if !s.side.forge.caps().topics {
         let err = s
             .stack
-            .refresh_heads(&s.connection, &["--topic", "node"])
+            .sync_heads(&s.connection, &["--topic", "node"])
             .await
             .expect_err("a topic filter on a forge without topics must be refused");
         anyhow::ensure!(err.to_string().contains("no repository topics"), "{err}");
@@ -392,7 +392,7 @@ async fn refresh_targets(s: &Suite) -> anyhow::Result<()> {
     // Every forge with topics reported them, and the token reads every HEAD: complete.
     let h = s
         .stack
-        .refresh_heads(&s.connection, &["--topic", "node", "--require-complete"])
+        .sync_heads(&s.connection, &["--topic", "node", "--require-complete"])
         .await?;
     anyhow::ensure!(
         node > 0
@@ -564,7 +564,7 @@ async fn selectors(s: &Suite) -> anyhow::Result<()> {
     // A head refresh takes the same selector: one repository's HEAD, not the organisation's.
     let h = s
         .stack
-        .refresh_heads(&s.connection, &["--name", &name])
+        .sync_heads(&s.connection, &["--name", &name])
         .await?;
     // What the same selector lists, undeclared repositories included.
     let exact = listed_all(&["--name", &name]).await?.len() as i64;
@@ -1598,7 +1598,7 @@ async fn commit_pushed(s: &Suite) -> anyhow::Result<()> {
     // and the head refresh sees the move.
     let r = s.stack.reconcile(&s.connection).await?;
     anyhow::ensure!(r.recorded == 0, "reconcile recorded {}, want 0", r.recorded);
-    let h = s.stack.refresh_heads(&s.connection, &[]).await?;
+    let h = s.stack.sync_heads(&s.connection, &[]).await?;
     anyhow::ensure!(h.changed == 1, "head refresh changed {}, want 1", h.changed);
     let repos = s.stack.repos(&s.connection, false).await?;
     let name = s.side.full_name("compliant");
@@ -1741,7 +1741,7 @@ async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
         c.head,
         c.head_observed_at
     );
-    s.stack.refresh_heads(&s.connection, &[]).await?;
+    s.stack.sync_heads(&s.connection, &[]).await?;
     let c = find(s.stack.repos(&s.connection, false).await?)?;
     anyhow::ensure!(
         c.head.as_deref() == Some(sha.as_str()),
@@ -1775,7 +1775,7 @@ async fn archived(s: &Suite) -> anyhow::Result<()> {
         .await?;
     let r = s.stack.reconcile(&s.connection).await?;
     anyhow::ensure!(r.recorded == 1, "recorded {}, want 1", r.recorded);
-    let h = s.stack.refresh_heads(&s.connection, &[]).await?;
+    let h = s.stack.sync_heads(&s.connection, &[]).await?;
     let a = find(s.stack.repos(&s.connection, false).await?)?;
     anyhow::ensure!(a.archived, "{name} not archived");
     if s.side.forge == ForgeKind::Azuredevops {
@@ -1797,7 +1797,7 @@ async fn archived(s: &Suite) -> anyhow::Result<()> {
     // about the token. The refresh succeeds, partial: exit 0, and 1 with --require-complete.
     let only = s
         .stack
-        .refresh_heads(&s.connection, &["--archived", "true"])
+        .sync_heads(&s.connection, &["--archived", "true"])
         .await?;
     let readable = s.side.forge != ForgeKind::Azuredevops;
     anyhow::ensure!(

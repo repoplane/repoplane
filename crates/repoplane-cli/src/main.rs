@@ -74,9 +74,10 @@ enum Command {
     /// Reading HEADs is the cost: one git request per repository, against one API request per
     /// page of 50 to 100 repositories for the reconcile. `--no-heads` only reconciles (rec_…).
     ///
-    /// Each run's id is printed on stderr as it starts. Exits 0 when every run succeeded, 1
-    /// when one failed, and 3 when --timeout ran out first: the runs go on, and `repoplane run
-    /// wait <id>` picks one up.
+    /// Each run's id is printed on stderr as it starts, and a row per connection on stdout.
+    /// Exits 0 when every run succeeded, 1 when one failed or there is no connection, and 3
+    /// when --timeout ran out first: the runs go on, and `repoplane run wait <id>` picks one
+    /// up.
     #[command(group(
         clap::ArgGroup::new("selector")
             .args(["topic", "name", "archived"])
@@ -224,8 +225,8 @@ enum RepoCmd {
         /// Add HEAD AGE: how long ago each HEAD was observed (`never` when it was not).
         #[arg(long)]
         wide: bool,
-        /// Exit 1 unless the listing is complete: no repository the selector could not decide,
-        /// such as one on a forge without topics. The JSON `summary` says which, per connection.
+        /// Exit 1 unless the listing is complete: every connection reconciled, and no repository
+        /// the selector could not decide. The JSON `summary` says which, per connection.
         #[arg(long)]
         require_complete: bool,
     },

@@ -802,7 +802,7 @@ impl Stack {
 
     /// `sync`: reconciles, then reads HEADs of a connection's repositories (all, or those
     /// `filter` selects) and waits; the sync's head refresh.
-    pub async fn refresh_heads(
+    pub async fn sync_heads(
         &self,
         connection: &str,
         filter: &[&str],

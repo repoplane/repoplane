@@ -966,7 +966,7 @@ async fn disabled_repositories_recorded_as_empty_were_never_read(store: &Store) 
     );
 }
 
-/// `sync --heads --topic node`: the selector is kept with the sync, and its refresh, requested
+/// `sync --topic node`: the selector is kept with the sync, and its refresh, requested
 /// once the reconcile has recorded the inventory, chooses in that inventory: a repository the
 /// reconcile found is read. A selector that cannot choose is refused before anything starts.
 async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
