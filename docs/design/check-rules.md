@@ -295,14 +295,18 @@ Still open:
 
 ## Proposed first slice
 
-One branch, end to end:
+Three branches, each merged before the next starts, so each is reviewed on its own:
 
-1. `file: exists` / `file: absent` only; depth-1 fetch; evaluator version 1.
-2. The tables above, `rule apply/list/show/delete`, `--prune`.
-3. The observation outcomes, including `empty` versus `missing_branch` in the git adapter.
-4. `ScanWorkflow` per connection with observe, plan, evaluate, record; `--force`.
-5. `repoplane check` with coverage and compliance, exit codes 0–4, `repo list --rule --verdict`,
-   `run show/wait scn_…` with both flags.
+1. **`git-empty-vs-missing-branch`**: the git adapter tells an `empty` repository from a
+   `missing_branch`, and head refreshes record the difference. Useful now; scans build on it.
+2. **`rules`**: the rule tables with immutable versions (evaluator version 1),
+   `PUT/GET/DELETE /v1/rules`, `rule apply -f [--prune]`, `rule list/show/delete`. Nothing is
+   evaluated yet.
+3. **`scans`**: the scan and result tables; `ScanWorkflow` per connection with observe, plan,
+   evaluate (`file: exists` / `file: absent` only, depth-1 fetch), record; `--force`;
+   `repoplane check` with coverage and compliance, exit codes 0–4; `repo list --rule
+   --verdict`; `run show/wait scn_…` with both flags. Workflow and command go together: the
+   e2e suite drives the workflow through the CLI.
 
 Regression scenarios, in e2e or store tests as fits:
 
