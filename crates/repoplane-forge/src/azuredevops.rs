@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{Class, ForgeError};
 use crate::git::{self, GitAuth};
 use crate::http::{HttpClient, Transport, Verdict, classify_generic, header};
-use crate::{Listed, Lister, Page, Token, escape_segment, readable_branch};
+use crate::{Listed, Lister, Page, Token, escape_segment};
 
 const FORGE: &str = "azuredevops";
 const API_VERSION: &str = "api-version=7.1";
@@ -222,10 +222,7 @@ impl Lister for AzureDevops {
     }
 
     async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        match self.remote(&repo.snapshot)? {
-            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
-            None => Ok(crate::Tree::Empty),
-        }
+        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
     }
 
     /// `GET {org}/_apis/git/repositories/{id}`: a repository id is unique across the
@@ -316,13 +313,9 @@ impl AzureDevops {
     }
 
     /// `{base}/{org}/{project}/_git/{repo}`, from the configured base and the repository's
-    /// full name, never from a URL the forge sent. An empty repository (no default branch) has
-    /// no HEAD, disabled or not, and is not asked. A disabled one refuses every read, so it is
-    /// not asked either: its HEAD is unreadable, which is not the "none" of an empty repository.
-    fn remote(&self, s: &RepoSnapshot) -> Result<Option<git::Remote>, ForgeError> {
-        if s.empty {
-            return Ok(None);
-        }
+    /// full name, never from a URL the forge sent. A disabled repository refuses every read, so
+    /// it is not asked: its HEAD is unreadable, which is not the "none" of an empty repository.
+    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
         if s.archived {
             return Err(ForgeError::Unreadable {
                 forge: FORGE,
@@ -332,18 +325,15 @@ impl AzureDevops {
                 ),
             });
         }
-        let Some(branch) = readable_branch(s) else {
-            return Ok(None);
-        };
         let (project, name) = s
             .full_name
             .strip_prefix(&format!("{}/", self.org))
             .and_then(|rest| rest.split_once('/'))
             .ok_or_else(|| ForgeError::protocol(FORGE, format!("full name {:?}", s.full_name)))?;
-        Ok(Some(git::Remote {
+        Ok(git::Remote {
             url: git::remote_url(&self.base, &[&self.org, project, "_git", name])?,
-            branch: branch.to_string(),
-        }))
+            branch: s.default_branch.clone(),
+        })
     }
 }
 
@@ -579,16 +569,16 @@ mod tests {
     }
 
     #[test]
-    fn remotes_skip_empty_and_refuse_disabled_repositories() {
+    fn remotes_ask_empty_and_refuse_disabled_repositories() {
         let a = ado(ScriptedTransport::new(|_| panic!("no request expected")));
         let mut s = listed(Some("main"), false).snapshot;
         s.full_name = "org/my project/a b".into();
-        let r = a.remote(&s).unwrap().unwrap();
+        let r = a.remote(&s).unwrap();
         assert_eq!(
             r.url.as_str(),
             "https://dev.azure.com/org/my%20project/_git/a%20b"
         );
-        assert_eq!(r.branch, "main");
+        assert_eq!(r.branch.as_deref(), Some("main"));
         let disabled = a
             .remote(&listed(Some("main"), true).snapshot)
             .err()
@@ -596,12 +586,13 @@ mod tests {
         assert!(disabled.refuses_the_repository(), "{disabled}");
         assert!(!disabled.retryable(), "{disabled}");
         assert!(
-            a.remote(&listed(None, true).snapshot).unwrap().is_none(),
-            "disabled and empty: known to have no HEAD"
+            a.remote(&listed(None, true).snapshot).is_err(),
+            "disabled, empty or not"
         );
-        assert!(
-            a.remote(&listed(None, false).snapshot).unwrap().is_none(),
-            "empty"
+        assert_eq!(
+            a.remote(&listed(None, false).snapshot).unwrap().branch,
+            None,
+            "empty as listed: asked all the same"
         );
     }
 

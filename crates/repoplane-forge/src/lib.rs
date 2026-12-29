@@ -160,14 +160,6 @@ pub fn lister(
     })
 }
 
-/// The branch whose tip is a repository's HEAD, if there is one to read: an empty repository,
-/// or one with no default branch, has none, and costs no request.
-pub(crate) fn readable_branch(s: &RepoSnapshot) -> Option<&str> {
-    s.default_branch
-        .as_deref()
-        .filter(|b| !b.is_empty() && !s.empty)
-}
-
 /// Percent-encodes one path segment.
 pub fn escape_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

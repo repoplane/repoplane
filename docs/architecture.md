@@ -203,8 +203,11 @@ How the remote is built:
   never in the URL or on the command line.
 - git runs with a clean environment: no global or system config, no prompts; only proxy and CA
   variables pass through.
-- Empty and disabled repositories cost no call. An empty one is observed with no HEAD; a
-  disabled one is reported unread, as a refused read is, and keeps the HEAD it had.
+- Every repository is asked, whatever its listing said: a repository listed as empty may have
+  its first commit since, and only git's answer (no ref) observes it with no HEAD. One listed
+  with no default branch is asked for `HEAD` alone: commits there now leave it unread until a
+  reconcile records the branch. A disabled one costs no call: it is reported unread, as a
+  refused read is, and keeps the HEAD it had.
 
 Measured on the reseeded sandboxes (median of three syncs, 2026-10-06), reading the HEADs takes
 20.9 s for 2,139 repositories on GitHub, 8.7 s for 599 on GitLab and 18.6 s for 2,144 on Azure

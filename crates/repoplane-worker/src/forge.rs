@@ -196,7 +196,7 @@ pub async fn read_head(
         .next()
         .ok_or_else(|| ForgeError::protocol("worker", "heads() answered for no repository"))?;
     let [Listed { snapshot }] = listed;
-    let branch = snapshot.default_branch.as_deref().unwrap_or("");
+    let branch = snapshot.default_branch.as_deref().unwrap_or("(none recorded)");
     let (head, unread, unread_kind) = match answer {
         Ok(Head::At(sha)) => (Some(sha), None, UnreadKind::default()),
         Ok(Head::Empty) => (None, None, UnreadKind::default()),

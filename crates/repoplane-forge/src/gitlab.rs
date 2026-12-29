@@ -25,9 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{Class, ForgeError};
 use crate::git::{self, GitAuth};
 use crate::http::{HttpClient, Transport, classify_generic, header};
-use crate::{
-    Listed, Lister, Page, Token, escape_segment, link, numeric_id, readable_branch, within,
-};
+use crate::{Listed, Lister, Page, Token, escape_segment, link, numeric_id, within};
 
 const FORGE: &str = "gitlab";
 const PAGE_SIZE: u32 = 100;
@@ -236,10 +234,7 @@ impl Lister for Gitlab {
     }
 
     async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        match self.remote(&repo.snapshot)? {
-            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
-            None => Ok(crate::Tree::Empty),
-        }
+        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
     }
 
     /// `GET /projects/{id}`: by id, so a rename or a move between subgroups is followed. A
@@ -263,10 +258,7 @@ impl Lister for Gitlab {
 impl Gitlab {
     /// `{base}/{group}/{subgroups…}/{project}.git`, from the project's full path and the
     /// configured base, never from a URL the forge sent.
-    fn remote(&self, s: &RepoSnapshot) -> Result<Option<git::Remote>, ForgeError> {
-        let Some(branch) = readable_branch(s) else {
-            return Ok(None);
-        };
+    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
         let mut segments: Vec<String> = s.full_name.split('/').map(str::to_string).collect();
         let last = segments
             .pop()
@@ -274,10 +266,10 @@ impl Gitlab {
             .ok_or_else(|| ForgeError::protocol(FORGE, format!("full path {:?}", s.full_name)))?;
         segments.push(format!("{last}.git"));
         let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-        Ok(Some(git::Remote {
+        Ok(git::Remote {
             url: git::remote_url(&self.base, &segments)?,
-            branch: branch.to_string(),
-        }))
+            branch: s.default_branch.clone(),
+        })
     }
 }
 
@@ -475,25 +467,19 @@ mod tests {
     }
 
     #[test]
-    fn remotes_follow_the_full_path_and_skip_what_has_no_head() {
+    fn remotes_follow_the_full_path_and_ask_what_looks_empty() {
         let g = gitlab(
             ScriptedTransport::new(|_| ScriptedTransport::reply(200, "[]")),
             "acme",
         );
         let p: Project = serde_json::from_value(project(1, "acme/platform/core/api")).unwrap();
-        let r = g.remote(&p.into_listed().snapshot).unwrap().unwrap();
+        let r = g.remote(&p.into_listed().snapshot).unwrap();
         assert_eq!(r.url.as_str(), "http://g/acme/platform/core/api.git");
-        assert_eq!(r.branch, "main");
-        assert!(
-            g.remote(&listed("2", Some("main"), true).snapshot)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            g.remote(&listed("3", None, false).snapshot)
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(r.branch.as_deref(), Some("main"));
+        let empty = g.remote(&listed("2", Some("main"), true).snapshot).unwrap();
+        assert_eq!(empty.branch.as_deref(), Some("main"));
+        let unnamed = g.remote(&listed("3", None, false).snapshot).unwrap();
+        assert_eq!(unnamed.branch, None);
     }
 
     #[tokio::test]

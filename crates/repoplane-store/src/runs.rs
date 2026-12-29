@@ -450,15 +450,14 @@ impl Store {
     /// Closes the refresh as succeeded, unless the forge refused the token some targets and
     /// gave it the HEAD of none: a token every repository refuses (a missing scope) is the
     /// token's problem, not a repository's, and fails the refresh, saying so. An empty
-    /// repository is answered without asking the forge, so it does not count as read. A
+    /// repository is asked as any other, so its answer, no HEAD, counts as read. A
     /// repository the forge refuses whatever the token (`unavailable`, such as a disabled one)
     /// says nothing about the token: it leaves the refresh partial, never failed.
     pub async fn finish_refresh(&self, refresh: HeadRefreshId) -> Result<()> {
         let refused: Option<(i64, i64, i64, Option<String>)> = sqlx::query_as(
             "select u.refused, h.targeted,
                     (select count(*) from repositories r
-                     where r.id = any(h.targets) and r.head_sha is not null
-                       and r.head_observed_at >= h.started_at),
+                     where r.id = any(h.targets) and r.head_observed_at >= h.started_at),
                     u.example
              from head_refreshes h
              cross join lateral (

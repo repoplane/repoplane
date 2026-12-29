@@ -59,10 +59,17 @@ pub struct GitAuth {
     pub token: Token,
 }
 
-/// One HEAD to read: the remote, and the branch whose tip is wanted.
+/// One HEAD to read: the remote, and the default branch the inventory recorded, if any. Every
+/// repository is asked, whatever its listing said: only git's answer says it is empty now.
 pub struct Remote {
     pub url: url::Url,
-    pub branch: String,
+    pub branch: Option<String>,
+}
+
+impl Remote {
+    fn refname(&self) -> Option<String> {
+        self.branch.as_ref().map(|b| format!("refs/heads/{b}"))
+    }
 }
 
 /// What reading a repository's default-branch HEAD found. Only [`Head::At`] and
@@ -116,12 +123,14 @@ pub async fn fetch_tree(
     remote: &Remote,
     auth: Option<&GitAuth>,
 ) -> Result<Tree, ForgeError> {
+    let Some(refname) = remote.refname() else {
+        return absent(forge, remote, auth).await; // no branch recorded: none to fetch
+    };
     let scratch = tempfile::Builder::new()
         .prefix("repoplane-fetch-")
         .tempdir()
         .map_err(|e| ForgeError::Config(format!("a scratch directory: {e}")))?;
     let dir = scratch.path();
-    let refname = format!("refs/heads/{}", remote.branch);
     let scrub = |s: &str| match auth {
         Some(a) => a.token.scrub(s),
         None => s.to_string(),
@@ -173,12 +182,7 @@ pub async fn fetch_tree(
     if !out.status.success() {
         let stderr = scrub(String::from_utf8_lossy(&out.stderr).trim());
         if stderr.contains("couldn't find remote ref") {
-            // No such branch: an empty repository has none either. ls-remote tells them apart.
-            return match ls_remote(forge, remote, auth).await? {
-                Head::Empty => Ok(Tree::Empty),
-                Head::Gone => Ok(Tree::Gone),
-                _ => Ok(Tree::MissingBranch),
-            };
+            return absent(forge, remote, auth).await;
         }
         return match classify(forge, path, &stderr)? {
             Head::Gone => Ok(Tree::Gone),
@@ -227,8 +231,8 @@ pub async fn ls_remote(
     remote: &Remote,
     auth: Option<&GitAuth>,
 ) -> Result<Head, ForgeError> {
-    let refname = format!("refs/heads/{}", remote.branch);
-    let mut cmd = command(&remote.url, &refname, auth);
+    let refname = remote.refname();
+    let mut cmd = command(&remote.url, refname.as_deref(), auth);
     let scrub = |s: &str| match auth {
         Some(a) => a.token.scrub(s),
         None => s.to_string(),
@@ -254,14 +258,32 @@ pub async fn ls_remote(
     if !out.status.success() {
         return classify(forge, path, &stderr);
     }
-    read(forge, &String::from_utf8_lossy(&out.stdout), &refname)
+    read(
+        forge,
+        &String::from_utf8_lossy(&out.stdout),
+        refname.as_deref(),
+    )
+}
+
+/// What a repository whose branch could not be fetched holds: an empty repository has no
+/// branch either, and ls-remote tells them apart.
+async fn absent(
+    forge: &'static str,
+    remote: &Remote,
+    auth: Option<&GitAuth>,
+) -> Result<Tree, ForgeError> {
+    Ok(match ls_remote(forge, remote, auth).await? {
+        Head::Empty => Tree::Empty,
+        Head::Gone => Tree::Gone,
+        _ => Tree::MissingBranch,
+    })
 }
 
 /// What `ls-remote --symref … HEAD <refname>` printed: `<sha>\t<refname>` when the branch is
 /// there; `ref: refs/heads/<b>\tHEAD` and `<sha>\tHEAD` when the repository has a `HEAD`;
 /// nothing at all for an empty one. Read whole before deciding: the branch's commit is the
 /// HEAD only while `HEAD` names that branch, or names none (a server that does not say).
-fn read(forge: &'static str, stdout: &str, refname: &str) -> Result<Head, ForgeError> {
+fn read(forge: &'static str, stdout: &str, refname: Option<&str>) -> Result<Head, ForgeError> {
     let mut any = false;
     let mut head = None;
     let mut tip = None;
@@ -270,7 +292,7 @@ fn read(forge: &'static str, stdout: &str, refname: &str) -> Result<Head, ForgeE
         let Some((left, name)) = line.split_once('\t') else {
             continue;
         };
-        if name == refname && !left.starts_with("ref: ") {
+        if Some(name) == refname && !left.starts_with("ref: ") {
             tip = Some(left);
         }
         if name == "HEAD"
@@ -281,7 +303,7 @@ fn read(forge: &'static str, stdout: &str, refname: &str) -> Result<Head, ForgeE
     }
     let branch = |r: &str| r.strip_prefix("refs/heads/").unwrap_or(r).to_string();
     Ok(match (tip, head) {
-        (Some(_), Some(h)) if h != refname => Head::Moved { head: branch(h) },
+        (Some(_), Some(h)) if Some(h) != refname => Head::Moved { head: branch(h) },
         (Some(sha), _) => Head::At(crate::commit_id(forge, sha)?),
         (None, head) if any => Head::MissingBranch {
             head: head.map(branch),
@@ -292,19 +314,13 @@ fn read(forge: &'static str, stdout: &str, refname: &str) -> Result<Head, ForgeE
 
 /// The `ls-remote` process: the environment below, and `/` as its directory so that no
 /// repository around the worker lends git its configuration.
-fn command(url: &url::Url, refname: &str, auth: Option<&GitAuth>) -> Command {
+fn command(url: &url::Url, refname: Option<&str>, auth: Option<&GitAuth>) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear()
         .envs(env(url, auth))
         .current_dir("/")
-        .args([
-            "ls-remote",
-            "--quiet",
-            "--symref",
-            url.as_str(),
-            "HEAD",
-            refname,
-        ])
+        .args(["ls-remote", "--quiet", "--symref", url.as_str(), "HEAD"])
+        .args(refname)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     cmd
@@ -455,18 +471,12 @@ fn origin(url: &url::Url) -> String {
 /// not tell. At most [`CONCURRENCY`] git processes at once.
 pub async fn heads(
     forge: &'static str,
-    remotes: Vec<Result<Option<Remote>, ForgeError>>,
+    remotes: Vec<Result<Remote, ForgeError>>,
     auth: &GitAuth,
 ) -> Vec<Result<Head, ForgeError>> {
     let lookups: Vec<_> = remotes
         .into_iter()
-        .map(|r| async move {
-            match r {
-                Ok(Some(r)) => ls_remote(forge, &r, Some(auth)).await,
-                Ok(None) => Ok(Head::Empty),
-                Err(e) => Err(e),
-            }
-        })
+        .map(|r| async move { ls_remote(forge, &r?, Some(auth)).await })
         .collect();
     stream::iter(lookups).buffered(CONCURRENCY).collect().await
 }
@@ -536,7 +546,7 @@ mod tests {
     fn at(url: &url::Url, branch: &str) -> Remote {
         Remote {
             url: url.clone(),
-            branch: branch.into(),
+            branch: Some(branch.into()),
         }
     }
 
@@ -593,6 +603,28 @@ mod tests {
         let empty = url::Url::from_file_path(dir.path().join("empty.git")).unwrap();
         let head = ls_remote("t", &at(&empty, "main"), None).await.unwrap();
         assert_eq!(head, Head::Empty);
+        let unnamed = |url: &url::Url| Remote {
+            url: url.clone(),
+            branch: None,
+        };
+        let head = ls_remote("t", &unnamed(&empty), None).await.unwrap();
+        assert_eq!(head, Head::Empty, "no branch recorded, and none there");
+        let head = ls_remote("t", &unnamed(&url), None).await.unwrap();
+        assert_eq!(
+            head,
+            Head::MissingBranch {
+                head: Some("main".into())
+            },
+            "no branch recorded, but commits there now"
+        );
+        assert_eq!(
+            fetch_tree("t", &unnamed(&url), None).await.unwrap(),
+            Tree::MissingBranch
+        );
+        assert_eq!(
+            fetch_tree("t", &unnamed(&empty), None).await.unwrap(),
+            Tree::Empty
+        );
 
         let gone = url::Url::from_file_path(dir.path().join("gone.git")).unwrap();
         let head = ls_remote("t", &at(&gone, "main"), None).await.unwrap();
@@ -632,7 +664,7 @@ mod tests {
     #[test]
     fn reads_what_ls_remote_prints() {
         let sha = "4ced016a9a7580b80dce7c69802f1b6aae9a0b83";
-        let r = |out: &str| read("t", out, "refs/heads/main").unwrap();
+        let r = |out: &str| read("t", out, Some("refs/heads/main")).unwrap();
         assert_eq!(
             r(&format!(
                 "ref: refs/heads/main\tHEAD\n{sha}\tHEAD\n{sha}\trefs/heads/main\n"
@@ -665,7 +697,21 @@ mod tests {
         );
         assert_eq!(r(""), Head::Empty);
         assert_eq!(r("\n"), Head::Empty);
-        assert!(read("t", "nothex\trefs/heads/main\n", "refs/heads/main").is_err());
+        assert!(read("t", "nothex\trefs/heads/main\n", Some("refs/heads/main")).is_err());
+        // No branch recorded (an empty repository, as listed): asked all the same.
+        assert_eq!(read("t", "", None).unwrap(), Head::Empty);
+        assert_eq!(
+            read(
+                "t",
+                &format!("ref: refs/heads/main\tHEAD\n{sha}\tHEAD\n"),
+                None
+            )
+            .unwrap(),
+            Head::MissingBranch {
+                head: Some("main".into())
+            },
+            "commits since the listing: a branch the next reconcile records"
+        );
     }
 
     /// What happened is read from the status git reports, or from its words, never from the
@@ -795,7 +841,7 @@ mod tests {
     #[test]
     fn git_runs_outside_any_repository() {
         let url = url::Url::parse("https://github.com/o/r.git").unwrap();
-        let cmd = command(&url, "refs/heads/main", None);
+        let cmd = command(&url, Some("refs/heads/main"), None);
         assert_eq!(
             cmd.as_std().get_current_dir(),
             Some(std::path::Path::new("/"))

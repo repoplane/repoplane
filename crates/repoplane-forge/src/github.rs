@@ -201,10 +201,7 @@ impl Lister for Github {
     }
 
     async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        match self.remote(&repo.snapshot)? {
-            Some(r) => git::fetch_tree(FORGE, &r, Some(&self.git)).await,
-            None => Ok(crate::Tree::Empty),
-        }
+        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
     }
 
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than
@@ -229,22 +226,15 @@ impl Lister for Github {
 impl Github {
     /// `{git base}/{owner}/{repo}.git`, built from the configured base, never from a URL the
     /// forge sent: the credential only ever goes to the host the connection names.
-    ///
-    /// Unlike the other forges, GitHub's `empty` is a guess ([`Repo::looks_empty`]), so a
-    /// repository that looks empty is asked anyway: git's answer, no ref, is the authoritative
-    /// one, and a wrong guess would otherwise leave its HEAD unread for good.
-    fn remote(&self, s: &RepoSnapshot) -> Result<Option<git::Remote>, ForgeError> {
-        let Some(branch) = s.default_branch.as_deref().filter(|b| !b.is_empty()) else {
-            return Ok(None);
-        };
+    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
         let (owner, name) = s
             .full_name
             .split_once('/')
             .ok_or_else(|| ForgeError::protocol(FORGE, format!("full name {:?}", s.full_name)))?;
-        Ok(Some(git::Remote {
+        Ok(git::Remote {
             url: git::remote_url(&self.git_base, &[owner, &format!("{name}.git")])?,
-            branch: branch.to_string(),
-        }))
+            branch: s.default_branch.clone(),
+        })
     }
 }
 
@@ -367,9 +357,9 @@ mod tests {
             ScriptedTransport::reply(200, "[]")
         }));
         let s: Repo = serde_json::from_value(repo(1, "billing-api")).unwrap();
-        let r = g.remote(&s.into_listed().snapshot).unwrap().unwrap();
+        let r = g.remote(&s.into_listed().snapshot).unwrap();
         assert_eq!(r.url.as_str(), "https://github.com/acme/billing-api.git");
-        assert_eq!(r.branch, "main");
+        assert_eq!(r.branch.as_deref(), Some("main"));
     }
 
     #[tokio::test]
@@ -590,8 +580,8 @@ mod tests {
         assert!(limited.rate_limit_wait().is_some(), "{limited}");
     }
 
-    /// GitHub's `empty` is a guess, so a repository that looks empty is still asked: a wrong
-    /// guess must not leave its HEAD unread for good. One with no default branch is not.
+    /// GitHub's `empty` is a guess, so a repository that looks empty is still asked, as every
+    /// repository is: a wrong guess must not leave its HEAD unread for good.
     #[test]
     fn a_repository_that_looks_empty_is_asked_anyway() {
         let g = github(ScriptedTransport::new(|_| {
@@ -604,11 +594,11 @@ mod tests {
             .into_listed()
             .snapshot;
         assert!(s.empty, "the listing guesses it empty");
-        let remote = g.remote(&s).unwrap().unwrap();
-        assert_eq!(remote.branch, "main");
+        let remote = g.remote(&s).unwrap();
+        assert_eq!(remote.branch.as_deref(), Some("main"));
         let mut none = s.clone();
         none.default_branch = None;
-        assert!(g.remote(&none).unwrap().is_none());
+        assert_eq!(g.remote(&none).unwrap().branch, None);
     }
 
     /// The first page's `last` link names page 3: pages 2 and 3 can be fetched at once, but
