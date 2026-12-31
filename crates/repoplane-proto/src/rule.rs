@@ -170,7 +170,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// `PUT /v1/rules`: rules to create or update, matched on their names. With `prune`, every
-/// other rule is deleted, so the batch becomes the whole set.
+/// other rule is deleted, so the batch becomes the whole set. An empty batch is refused.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyRules {

@@ -67,8 +67,14 @@ struct Current {
 impl Store {
     /// Creates or updates the rules of the batch, matched on their names, and with `prune`
     /// deletes every other: all or nothing. A rule whose check, selector and description are
-    /// as recorded, under this evaluator version, is unchanged and gets no new version.
+    /// as recorded, under this evaluator version, is unchanged and gets no new version. An empty
+    /// batch is refused: with `prune` it would delete every rule, and without it do nothing.
     pub async fn apply_rules(&self, apply: &ApplyRules) -> Result<AppliedRules> {
+        if apply.rules.is_empty() {
+            return Err(StoreError::Invalid(
+                "no rules: deleting every rule is `rule delete`, one at a time".into(),
+            ));
+        }
         let mut specs = Vec::with_capacity(apply.rules.len());
         for r in &apply.rules {
             specs.push(r.canonical().map_err(StoreError::Invalid)?);

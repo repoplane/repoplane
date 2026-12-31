@@ -1274,6 +1274,20 @@ async fn rules_apply_by_name_and_version_what_changes(store: &Store) {
         Err(StoreError::NotFound(_))
     ));
 
+    // An empty batch is refused, pruning or not: it never deletes every rule.
+    for prune in [true, false] {
+        assert!(matches!(
+            store
+                .apply_rules(&ApplyRules {
+                    rules: vec![],
+                    prune
+                })
+                .await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert_eq!(store.rules().await.unwrap().len(), 1);
+
     // A name deleted and written again is a new rule.
     let a = store
         .apply_rules(&ApplyRules {
