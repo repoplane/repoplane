@@ -36,6 +36,15 @@ pub struct RepoSnapshot {
     pub locator: String,
 }
 
+/// One slice of a head refresh's targets: in a fixed order, frozen with the refresh, so a slice
+/// replayed or retried is the same slice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RefreshSlice {
+    pub refresh: crate::id::HeadRefreshId,
+    pub offset: u32,
+    pub limit: u32,
+}
+
 /// One repository whose HEAD a refresh reads, as the inventory holds it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HeadTarget {

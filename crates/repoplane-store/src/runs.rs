@@ -7,7 +7,9 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use repoplane_proto::id::{HeadRefreshId, ReconcileId};
-use repoplane_proto::inventory::{HeadTarget, ObservedHead, RepoSnapshot, UnseenRepo};
+use repoplane_proto::inventory::{
+    HeadTarget, ObservedHead, RefreshSlice, RepoSnapshot, UnseenRepo,
+};
 use uuid::Uuid;
 
 use crate::{Result, Store, StoreError};
@@ -84,7 +86,7 @@ pub(crate) async fn write_head(
 }
 
 #[derive(sqlx::FromRow)]
-struct TargetRow {
+pub(crate) struct SnapshotRow {
     external_id: String,
     full_name: String,
     name: String,
@@ -94,6 +96,26 @@ struct TargetRow {
     empty: bool,
     web_url: Option<String>,
     locator: String,
+}
+
+/// The columns of a [`SnapshotRow`], of `repositories r`.
+pub(crate) const SNAPSHOT_COLUMNS: &str = "r.external_id, r.full_name, r.name, r.default_branch,
+    r.archived, r.topics, r.empty, r.web_url, r.locator";
+
+impl From<SnapshotRow> for RepoSnapshot {
+    fn from(t: SnapshotRow) -> Self {
+        RepoSnapshot {
+            external_id: t.external_id,
+            full_name: t.full_name,
+            name: t.name,
+            default_branch: t.default_branch,
+            archived: t.archived,
+            topics: t.topics,
+            empty: t.empty,
+            web_url: t.web_url,
+            locator: t.locator,
+        }
+    }
 }
 
 impl Store {
@@ -303,48 +325,47 @@ impl Store {
 
     // --- head refresh --------------------------------------------------------------------------
 
-    /// Marks the refresh running and returns its targets as the inventory holds them now: a
-    /// repository gone inaccessible since the refresh was requested, or one with no locator
-    /// yet, is not read.
-    pub async fn start_refresh(&self, refresh: HeadRefreshId) -> Result<Vec<HeadTarget>> {
-        let n = sqlx::query(
+    /// Marks the refresh running and returns how many repositories it targets: each slice
+    /// reads its own with [`Store::refresh_targets`].
+    pub async fn start_refresh(&self, refresh: HeadRefreshId) -> Result<u32> {
+        let n: Option<i32> = sqlx::query_scalar(
             "update head_refreshes set status = 'running', started_at = coalesce(started_at, now())
-             where id = $1 and status in ('queued', 'running')",
+             where id = $1 and status in ('queued', 'running')
+             returning cardinality(targets)",
         )
         .bind(refresh.uuid())
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if n == 0 {
-            return Err(StoreError::Invalid(format!(
-                "head refresh {refresh} is not queued or running"
-            )));
-        }
-        let targets: Vec<TargetRow> = sqlx::query_as(
-            "select r.external_id, r.full_name, r.name, r.default_branch, r.archived,
-                    r.topics, r.empty, r.web_url, r.locator
-             from head_refreshes h join repositories r on r.id = any(h.targets)
-             where h.id = $1 and r.status = 'active' and r.locator <> ''
-             order by r.full_name",
-        )
-        .bind(refresh.uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        let n = n.ok_or_else(|| {
+            StoreError::Invalid(format!("head refresh {refresh} is not queued or running"))
+        })?;
+        u32::try_from(n).map_err(|_| StoreError::Invalid(format!("head refresh {refresh}: {n}")))
+    }
+
+    /// One slice of the refresh's targets: by repository id among those frozen with the
+    /// refresh, so a slice asked again is the same slice. Of those, the ones still active with a
+    /// locator are returned, as the inventory holds them now: a repository gone inaccessible
+    /// since the refresh was requested, or one with no locator yet, is not read.
+    pub async fn refresh_targets(&self, s: &RefreshSlice) -> Result<Vec<HeadTarget>> {
+        let rows: Vec<SnapshotRow> = sqlx::query_as(&format!(
+            "with slice as (
+                 select t.id from head_refreshes h cross join unnest(h.targets) as t(id)
+                 where h.id = $1
+                 order by t.id offset $2 limit $3
+             )
+             select {SNAPSHOT_COLUMNS}
+             from slice join repositories r on r.id = slice.id
+             where r.status = 'active' and r.locator <> ''
+             order by r.id"
+        ))
+        .bind(s.refresh.uuid())
+        .bind(i64::from(s.offset))
+        .bind(i64::from(s.limit))
         .fetch_all(&self.pool)
         .await?;
-        Ok(targets
+        Ok(rows
             .into_iter()
-            .map(|t| HeadTarget {
-                repo: RepoSnapshot {
-                    external_id: t.external_id,
-                    full_name: t.full_name,
-                    name: t.name,
-                    default_branch: t.default_branch,
-                    archived: t.archived,
-                    topics: t.topics,
-                    empty: t.empty,
-                    web_url: t.web_url,
-                    locator: t.locator,
-                },
-            })
+            .map(|r| HeadTarget { repo: r.into() })
             .collect())
     }
 

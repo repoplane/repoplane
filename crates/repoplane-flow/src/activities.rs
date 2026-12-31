@@ -10,6 +10,7 @@ use temporalio_macros::activity_definitions;
 use temporalio_sdk::activities::ActivityError;
 
 use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
+pub use repoplane_proto::inventory::RefreshSlice;
 use repoplane_proto::inventory::{
     ConnectionSpec, HeadTarget, ObservedHead, RepoSnapshot, SyncHeads, UnseenRepo,
 };
@@ -180,9 +181,16 @@ impl Control {
         unimplemented!()
     }
 
-    /// Marks the refresh running and returns its targets as the inventory holds them now.
+    /// Marks the refresh running and returns how many repositories it targets.
     #[activity]
-    pub fn start_refresh(input: HeadRefreshId) -> Result<Vec<HeadTarget>, ActivityError> {
+    pub fn start_refresh(input: HeadRefreshId) -> Result<u32, ActivityError> {
+        unimplemented!()
+    }
+
+    /// One slice of the refresh's repositories as the inventory holds them now, the same
+    /// however often asked.
+    #[activity]
+    pub fn refresh_targets(input: RefreshSlice) -> Result<Vec<HeadTarget>, ActivityError> {
         unimplemented!()
     }
 

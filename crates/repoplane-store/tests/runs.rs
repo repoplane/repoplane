@@ -9,7 +9,9 @@ use repoplane_proto::api::{
     AuthMode, Connection, CreateConnection, RepositoryStatus, RunStatus, Selector, Unselected,
 };
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
-use repoplane_proto::inventory::{ObservedHead, RepoSnapshot, UnreadKind};
+use repoplane_proto::inventory::{
+    HeadTarget, ObservedHead, RefreshSlice, RepoSnapshot, UnreadKind,
+};
 use repoplane_proto::rule::{ApplyRules, Change, RuleSpec};
 use repoplane_proto::scan::work::{Evaluated, Observation, PlanScan, RecordScan, TargetResult};
 use repoplane_proto::scan::{CheckVerdict, Outcome, RequestScan, Scan, Verdict};
@@ -175,11 +177,29 @@ async fn reconcile(store: &Store, c: &Connection, repos: &[RepoSnapshot]) {
 /// A started refresh of `c`'s repositories: its id and its targets' forge ids.
 async fn refresh(store: &Store, c: &Connection, filter: Selector) -> (HeadRefreshId, Vec<String>) {
     let r = store.request_head_refresh(c, &filter).await.unwrap();
-    let targets = store.start_refresh(r.id).await.unwrap();
+    let targets = started_refresh(store, r.id).await;
     (
         r.id,
         targets.into_iter().map(|t| t.repo.external_id).collect(),
     )
+}
+
+/// Starts a refresh and reads its targets as its slices would, two at a time: every one once,
+/// a slice asked again the same.
+async fn started_refresh(store: &Store, refresh: HeadRefreshId) -> Vec<HeadTarget> {
+    let n = store.start_refresh(refresh).await.unwrap();
+    let mut targets = Vec::new();
+    for offset in (0..n).step_by(2) {
+        let slice = RefreshSlice {
+            refresh,
+            offset,
+            limit: 2,
+        };
+        let read = store.refresh_targets(&slice).await.unwrap();
+        assert_eq!(store.refresh_targets(&slice).await.unwrap(), read);
+        targets.extend(read);
+    }
+    targets
 }
 
 /// Rows recorded before migration 0002 have no locator until a reconcile writes one; a refresh
@@ -200,7 +220,7 @@ async fn repositories_without_a_locator_are_not_refreshed(store: &Store) {
         .await
         .unwrap();
     assert_eq!(r.targeted, 1);
-    let (_, targets) = (r.id, store.start_refresh(r.id).await.unwrap());
+    let targets = started_refresh(store, r.id).await;
     assert_eq!(
         targets
             .iter()
@@ -1059,10 +1079,7 @@ async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
         .unwrap();
     store.finish_reconcile(r.id).await.unwrap();
     let heads = store.sync_heads(sync.id).await.unwrap();
-    let (_, targets) = (
-        heads.refresh,
-        store.start_refresh(heads.refresh).await.unwrap(),
-    );
+    let targets = started_refresh(store, heads.refresh).await;
     let mut read: Vec<_> = targets.into_iter().map(|t| t.repo.external_id).collect();
     read.sort();
     assert_eq!(read, ["node-api", "node-new"]);
