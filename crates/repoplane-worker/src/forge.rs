@@ -441,14 +441,14 @@ mod tests {
                 "1",
                 Tree::At {
                     commit: "b".repeat(40),
-                    entries: vec!["README.md".into(), "src".into()],
+                    entries: vec!["README.md".into(), "src/lib.rs".into()],
                 },
             )
             .forbidden("3");
         let checks = [
-            (0, exists("README.md", 1)),
-            (1, exists("CODEOWNERS", 1)),
-            (2, exists("README.md", 99)),
+            (0, exists("README.md", EVALUATOR_VERSION)),
+            (1, exists("CODEOWNERS", EVALUATOR_VERSION)),
+            (2, exists("README.md", 1)),
         ];
         let tree = |e: Evaluated| match e {
             Evaluated::Tree { revision, verdicts } => (revision, verdicts),

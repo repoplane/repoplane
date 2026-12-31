@@ -100,7 +100,9 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// What fetching a repository's default branch found: its tree, or what stood in the way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tree {
-    /// The branch's commit, and every entry of its tree (files and directories), by path.
+    /// The branch's commit, and every file of its tree by path: regular, executable and
+    /// symbolic links (a link is a file in git, whatever it points at). Directories and
+    /// submodules are not files.
     At {
         commit: String,
         entries: Vec<String>,
@@ -117,7 +119,7 @@ pub enum Tree {
 
 /// The tree at the tip of `branch` on `url`: fetched at depth 1 into a scratch bare repository
 /// that is deleted after, and listed with `ls-tree`. Nothing is checked out, and no file is
-/// read: a file check needs the entries only.
+/// read: a file check needs the paths of the files only.
 pub async fn fetch_tree(
     forge: &'static str,
     remote: &Remote,
@@ -205,9 +207,7 @@ pub async fn fetch_tree(
     let listed = run(vec![
         "ls-tree".into(),
         "-r".into(),
-        "-t".into(),
         "-z".into(),
-        "--name-only".into(),
         commit.clone(),
     ])
     .output()
@@ -216,11 +216,16 @@ pub async fn fetch_tree(
     if !listed.status.success() {
         return Err(ForgeError::protocol(forge, "git ls-tree failed"));
     }
+    // `<mode> <type> <object>\t<path>`: `-r` lists blobs and submodules (commits), never trees.
     let entries = listed
         .stdout
         .split(|b| *b == 0)
-        .filter(|e| !e.is_empty())
-        .map(|e| String::from_utf8_lossy(e).into_owned())
+        .filter_map(|e| {
+            let tab = e.iter().position(|b| *b == b'\t')?;
+            let (meta, path) = (&e[..tab], &e[tab + 1..]);
+            (meta.split(|b| *b == b' ').nth(1) == Some(b"blob"))
+                .then(|| String::from_utf8_lossy(path).into_owned())
+        })
         .collect();
     Ok(Tree::At { commit, entries })
 }
@@ -550,15 +555,19 @@ mod tests {
         }
     }
 
-    /// A fetch lists the whole tree at the branch's tip, directories included; a branch the
-    /// repository does not have, an empty repository and none are told apart.
+    /// A fetch lists the files at the branch's tip, links included, never a directory nor a
+    /// submodule; a branch the repository does not have, an empty repository and none are told
+    /// apart.
     #[tokio::test]
     async fn a_fetch_lists_the_tree_at_the_tip() {
         let (dir, url, sha) = repository();
         let work = dir.path().join("work");
         std::fs::create_dir_all(work.join(".github")).unwrap();
         std::fs::write(work.join(".github/CODEOWNERS"), "* @a\n").unwrap();
+        std::os::unix::fs::symlink(".github/CODEOWNERS", work.join("CODEOWNERS")).unwrap();
         git(&work, &["add", "."]);
+        let gitlink = format!("160000,{sha},vendor");
+        git(&work, &["update-index", "--add", "--cacheinfo", &gitlink]);
         git(&work, &["commit", "-q", "-m", "owners"]);
         git(&work, &["push", "-q", "../bare.git", "main"]);
         let Tree::At { commit, entries } = fetch_tree("t", &at(&url, "main"), None).await.unwrap()
@@ -566,7 +575,7 @@ mod tests {
             panic!("a tree")
         };
         assert_ne!(commit, sha, "the tip, not the first commit");
-        assert_eq!(entries, [".github", ".github/CODEOWNERS", "README.md"]);
+        assert_eq!(entries, [".github/CODEOWNERS", "CODEOWNERS", "README.md"]);
         assert_eq!(
             fetch_tree("t", &at(&url, "trunk"), None).await.unwrap(),
             Tree::MissingBranch

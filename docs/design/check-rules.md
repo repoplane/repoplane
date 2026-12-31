@@ -310,6 +310,10 @@ Where the first slice differs from the text above, and why:
   only the selector or the description reuses them, as the digest intends.
 - **The table** has STATUS and RUN columns, as every run's table does.
 - **Evidence for a glob** is the first path that matched: a path the tree holds, never content.
+- **A `file` check matches files only** (evaluator version 2): a regular or executable file, or a
+  symbolic link, whatever it points at. A directory is not one (`file: exists, path: src` fails),
+  nor is a submodule. Version 1 matched directories too; its rule versions are refused
+  (`evaluator_unsupported`) until `rule apply` gives them a new version.
 - **A scan records the HEADs it reads**, under the head refresh's guards (still the default
   branch, not older than the HEAD held). A pass or a fail is `stale` when the rule has a newer
   version or the inventory's HEAD is not the revision it checked: a newer commit, a repository

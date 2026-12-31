@@ -11,15 +11,17 @@ use crate::id::{RuleId, RuleVersionId};
 /// What a check means, as the worker evaluates it. A change to that meaning (a bug fix
 /// included) bumps it, which makes results recorded under the earlier one history: a worker
 /// refuses a check of a version it does not implement rather than guess.
-pub const EVALUATOR_VERSION: i32 = 1;
+/// 2: a `file` check matches files only (links included), never a directory.
+pub const EVALUATOR_VERSION: i32 = 2;
 
 /// What a `file` check asks of the tree.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FileCheck {
-    /// One of the paths is in the tree, or a file matches the glob.
+    /// One of the paths is a file of the tree, or a file matches the glob. A directory is not
+    /// a file; a symbolic link is, whatever it points at.
     Exists,
-    /// None of the paths is in the tree, and no file matches the glob.
+    /// None of the paths is a file of the tree, and no file matches the glob.
     Absent,
 }
 
@@ -36,7 +38,7 @@ pub struct Check {
         deserialize_with = "one_or_many"
     )]
     pub path: Vec<String>,
-    /// A pattern over every path in the tree, `**` crossing directories: `**/.env`.
+    /// A pattern over the path of every file in the tree, `**` crossing directories: `**/.env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
 }

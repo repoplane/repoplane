@@ -135,13 +135,13 @@ impl Verdict {
     }
 }
 
-/// Evaluates a check against the entries of a tree (every file and directory, by its path from
-/// the root). One of `path` there, or an entry the glob matches, is what `exists` wants and
+/// Evaluates a check against the files of a tree, by their paths from the root (a directory is
+/// not one). One of `path` there, or a file the glob matches, is what `exists` wants and
 /// `absent` does not; the evidence is the first such path.
-pub fn evaluate(check: &Check, entries: &[String]) -> Verdict {
+pub fn evaluate(check: &Check, files: &[String]) -> Verdict {
     let hit = match &check.glob {
-        Some(g) => entries.iter().find(|e| glob_match(g, e)).cloned(),
-        None => check.path.iter().find(|p| entries.contains(p)).cloned(),
+        Some(g) => files.iter().find(|f| glob_match(g, f)).cloned(),
+        None => check.path.iter().find(|p| files.contains(p)).cloned(),
     };
     let (outcome, reason) = match (check.file, &hit) {
         (FileCheck::Exists, Some(_)) | (FileCheck::Absent, None) => (Outcome::Pass, None),
@@ -414,13 +414,7 @@ mod tests {
 
     #[test]
     fn a_file_check_reads_the_tree() {
-        let tree = entries(&[
-            "README.md",
-            "src",
-            "src/.env",
-            ".github",
-            ".github/CODEOWNERS",
-        ]);
+        let tree = entries(&["README.md", "src/.env", ".github/CODEOWNERS"]);
         let exists = |path: &[&str]| Check {
             file: FileCheck::Exists,
             path: entries(path),
@@ -434,8 +428,21 @@ mod tests {
             (v.outcome, v.reason.as_deref(), v.path),
             (Outcome::Fail, Some(reason::NOT_FOUND), None)
         );
-        // A directory is an entry too.
-        assert_eq!(evaluate(&exists(&["src"]), &tree).outcome, Outcome::Pass);
+        // A directory is not a file: `src` holds one, and is neither.
+        assert_eq!(evaluate(&exists(&["src"]), &tree).outcome, Outcome::Fail);
+        let dir = |file| Check {
+            file,
+            path: vec![],
+            glob: Some("src".into()),
+        };
+        assert_eq!(
+            evaluate(&dir(FileCheck::Exists), &tree).outcome,
+            Outcome::Fail
+        );
+        assert_eq!(
+            evaluate(&dir(FileCheck::Absent), &tree).outcome,
+            Outcome::Pass
+        );
 
         let absent = Check {
             file: FileCheck::Absent,
