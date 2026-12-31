@@ -127,9 +127,7 @@ impl RuleSpec {
     pub fn canonical(&self) -> Result<RuleSpec, String> {
         let name = &self.name;
         if !valid_name(name) {
-            return Err(format!(
-                "rule {name:?}: a name is 1-63 letters, digits, '-', '_' or '.'"
-            ));
+            return Err(format!("rule {name:?}: a name is {NAME_FORMAT}"));
         }
         if crate::id::looks_like::<crate::id::Rul>(name) {
             return Err(format!(
@@ -160,9 +158,15 @@ impl RuleSpec {
     }
 }
 
-/// A connection's or a rule's name: 1-63 letters, digits, `-`, `_` or `.`.
+/// What [`valid_name`] wants, as errors say it.
+pub const NAME_FORMAT: &str = "1-63 letters, digits, '-', '_' or '.', other than '.' and '..'";
+
+/// A connection's or a rule's name: 1-63 letters, digits, `-`, `_` or `.`, and never `.` or
+/// `..`, which a URL path would resolve away (`/v1/rules/..` is `/v1/`).
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= 63
         && name
             .bytes()
@@ -310,8 +314,11 @@ mod tests {
             ))
         };
         assert!(named("node-engine-22").is_ok());
+        assert!(named("...").is_ok() && named(".github").is_ok());
         for bad in [
             "",
+            ".",
+            "..",
             "a b",
             "a/b",
             &"x".repeat(64),

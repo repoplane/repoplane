@@ -291,8 +291,9 @@ fn validate_connection(c: &CreateConnection) -> Result<()> {
     let bad = |m: String| Err(StoreError::Invalid(m));
     if !repoplane_proto::rule::valid_name(&c.name) {
         return bad(format!(
-            "name {:?}: want 1-63 letters, digits, '-', '_' or '.'",
-            c.name
+            "name {:?}: want {}",
+            c.name,
+            repoplane_proto::rule::NAME_FORMAT
         ));
     }
     if repoplane_proto::id::looks_like::<repoplane_proto::id::Con>(&c.name) {
