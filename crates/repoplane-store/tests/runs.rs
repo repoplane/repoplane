@@ -1572,6 +1572,23 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
         .unwrap();
     assert_eq!(failing.items.len(), 1);
 
+    // A finished scan says what it saw: renamed since, the repository keeps the name the scan
+    // knew it by there.
+    let fleet = |blank: &str| {
+        [
+            repo("api", "main", &["node"]),
+            repo("locked", "main", &["node"]),
+            RepoSnapshot {
+                empty: true,
+                full_name: format!("org/{blank}"),
+                ..repo("blank", "main", &[])
+            },
+        ]
+    };
+    reconcile(store, &c, &fleet("renamed")).await;
+    assert_eq!(store.scan(s.id).await.unwrap(), done);
+    reconcile(store, &c, &fleet("blank")).await;
+
     // Unchanged HEADs: everything cached, nothing to evaluate.
     let again = store
         .request_scan(&c, &RequestScan::default())

@@ -141,8 +141,9 @@ impl Store {
             // The targets and what the selector cannot decide, from one snapshot.
             let (selected, unselected): (i64, i64) = sqlx::query_as(&format!(
                 "with chosen as (
-                     insert into scan_targets (scan_id, organization_id, rule_version_id, repository_id)
-                     select $7, $2, $3, id from repositories
+                     insert into scan_targets
+                         (scan_id, organization_id, rule_version_id, repository_id, full_name)
+                     select $7, $2, $3, id, full_name from repositories
                      where connection_id = $1 and status = 'active' and locator <> ''
                        and ({cond})
                      returning 1
@@ -226,11 +227,11 @@ impl Store {
             "select f.rule_version_id, f.full_name, f.outcome, f.reason, f.path
              from scan_rules sr
              cross join lateral (
-                 select t.rule_version_id, r.full_name, t.outcome, t.reason, t.path
-                 from scan_targets t join repositories r on r.id = t.repository_id
+                 select t.rule_version_id, t.full_name, t.outcome, t.reason, t.path
+                 from scan_targets t
                  where t.scan_id = sr.scan_id and t.rule_version_id = sr.rule_version_id
                    and t.outcome <> 'pass'
-                 order by r.full_name
+                 order by t.full_name
                  limit $2
              ) f
              where sr.scan_id = $1",
@@ -402,7 +403,7 @@ impl Store {
             // repository's, whichever rule it is for.
             sqlx::query(
                 "update scan_targets
-                 set observation = $3, observed_revision = $4,
+                 set observation = $3, observed_revision = $4, observed_branch = $7,
                      outcome = case when $5::text is null then outcome else $5 end,
                      reason = case when $5::text is null then reason else $6 end
                  where scan_id = $1 and repository_id = $2",
@@ -413,6 +414,7 @@ impl Store {
             .bind(&revision)
             .bind(outcome.map(Outcome::as_str))
             .bind(&t.head.unread)
+            .bind(&t.head.branch)
             .execute(&mut *tx)
             .await?;
         }
@@ -580,8 +582,8 @@ impl Store {
         let (refused, read, example): (i64, i64, Option<String>) = sqlx::query_as(
             "select count(distinct t.repository_id) filter (where t.observation = 'refused'),
                     count(*) filter (where t.observation in ('observed', 'empty')),
-                    min(r.full_name || ': ' || t.reason) filter (where t.observation = 'refused')
-             from scan_targets t join repositories r on r.id = t.repository_id
+                    min(t.full_name || ': ' || t.reason) filter (where t.observation = 'refused')
+             from scan_targets t
              where t.scan_id = $1",
         )
         .bind(scan.uuid())

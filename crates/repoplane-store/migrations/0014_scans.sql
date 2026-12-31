@@ -53,6 +53,11 @@ create table scan_targets (
     organization_id    uuid not null references organizations (id),
     rule_version_id    uuid not null references rule_versions (id),
     repository_id      uuid not null references repositories (id) on delete cascade,
+    -- As the inventory named the repository when the scan was requested: a finished scan
+    -- reports what it saw, whatever the repository is called since.
+    full_name          text not null,
+    -- The default branch the HEAD was read from, when it was read.
+    observed_branch    text,
     observation        text check (observation in
                            ('observed', 'empty', 'refused', 'unavailable', 'missing_branch', 'gone')),
     observed_revision  text,

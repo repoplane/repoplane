@@ -93,8 +93,8 @@ check_results  (id, rule_version_id, repository_id, revision, verdict pass|fail,
                unique (rule_version_id, repository_id, revision)
 scans          (id, organization_id, connection_id, status, force, requested_at, finished_at)
 scan_rules     (scan_id, rule_version_id, selected, unselected)   -- frozen at start
-scan_targets   (scan_id, rule_version_id, repository_id,
-                observation, observed_revision, evaluated_revision,
+scan_targets   (scan_id, rule_version_id, repository_id, full_name,
+                observed_branch, observation, observed_revision, evaluated_revision,
                 outcome, result_id, cached, reason)
                primary key (scan_id, rule_version_id, repository_id)
 ```
@@ -143,7 +143,9 @@ since, or the rule has a newer version. A repository whose latest scan left it `
 
 **History is reproducible.** A finished scan reads from its own `scan_rules` and `scan_targets`
 and the immutable `rule_versions` and `check_results` they point to: later rule edits, reconciles
-and scans change nothing about it. "When did this start failing", "last verified", "evaluated
+and scans change nothing about it. A target keeps the repository's name as the scan found it, and
+the branch its HEAD was read from: a repository renamed, transferred or with another default
+branch since is reported as the scan saw it, the repository's id being what stays. "When did this start failing", "last verified", "evaluated
 versus cached" are queries on `scan_targets`. Retention: keep everything until the volume says
 otherwise; `scan_targets` is the table that grows (one row per rule and target per scan).
 
