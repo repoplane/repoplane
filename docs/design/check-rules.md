@@ -93,8 +93,8 @@ check_results  (id, rule_version_id, repository_id, revision, verdict pass|fail,
                unique (rule_version_id, repository_id, revision)
 scans          (id, organization_id, connection_id, status, force, requested_at, finished_at)
 scan_rules     (scan_id, rule_version_id, selected, unselected)   -- frozen at start
-scan_targets   (scan_id, rule_version_id, repository_id,
-                observation, observed_revision, evaluated_revision,
+scan_targets   (scan_id, rule_version_id, repository_id, full_name,
+                observed_branch, observation, observed_revision, evaluated_revision,
                 outcome, result_id, cached, reason)
                primary key (scan_id, rule_version_id, repository_id)
 ```
@@ -143,7 +143,9 @@ since, or the rule has a newer version. A repository whose latest scan left it `
 
 **History is reproducible.** A finished scan reads from its own `scan_rules` and `scan_targets`
 and the immutable `rule_versions` and `check_results` they point to: later rule edits, reconciles
-and scans change nothing about it. "When did this start failing", "last verified", "evaluated
+and scans change nothing about it. A target keeps the repository's name as the scan found it, and
+the branch its HEAD was read from: a repository renamed, transferred or with another default
+branch since is reported as the scan saw it, the repository's id being what stays. "When did this start failing", "last verified", "evaluated
 versus cached" are queries on `scan_targets`. Retention: keep everything until the volume says
 otherwise; `scan_targets` is the table that grows (one row per rule and target per scan).
 
@@ -296,6 +298,38 @@ Still open:
    how often a busy fleet hits it.
 3. **Deterministic errors**: cache "does not parse" at a revision if re-fetching it every scan
    costs too much.
+
+## As built (first slice)
+
+Where the first slice differs from the text above, and why:
+
+- **Targets are frozen when the scan is requested**, not when it starts, as a head refresh's
+  are: the scan's counts exist from its first answer, and `unchecked` is simply a target no
+  step reached. `start_scan` hands the workflow what was frozen.
+- **`POST /v1/connections/{connection}/scans`** (`{ rules: [names or ids], force }`), like the
+  other runs, rather than `POST /v1/scans`.
+- **Results are keyed on the check's digest**, not on the rule version: a version that changes
+  only the selector or the description reuses them, as the digest intends.
+- **The table** has STATUS and RUN columns, as every run's table does.
+- **Evidence for a glob** is the first path that matched: a path the tree holds, never content.
+- **A `file` check matches files only** (evaluator version 2): a regular or executable file, or a
+  symbolic link, whatever it points at. A directory is not one (`file: exists, path: src` fails),
+  nor is a submodule. A glob's `?` is one character, not one byte (`file?.txt` matches
+  `fileé.txt`), and matching a path takes at most the pattern's length times the path's.
+  Version 1 matched directories, and bytes; its rule versions are refused
+  (`evaluator_unsupported`) until `rule apply` gives them a new version.
+- **A scan records the HEADs it reads**, under the head refresh's guards (still the default
+  branch, not older than the HEAD held). A pass or a fail is `stale` when the rule has a newer
+  version or the inventory's HEAD is not the revision it checked: a newer commit, a repository
+  seen empty since, or none (its default branch changed). A superseded target reads `unread`
+  in `repo list`, as every target the scan could not check does.
+- **Payloads are bounded by size, not counts alone.** Slices read their own repositories
+  (none holds the whole scan), and are sized by their history (at most 500 repositories, fewer
+  as the checks grow); verdicts are recorded in batches of at most 512 KiB; a check is at most
+  4 KiB as JSON; evidence and unread reasons at most 1,000 characters; a fetch that could not
+  be made is one verdict for every check, said once.
+- **Not yet:** a fetch has a timeout (120 s, then `error: fetch_timeout`) but no byte budget,
+  since a file check reads no blob.
 
 ## Proposed first slice
 

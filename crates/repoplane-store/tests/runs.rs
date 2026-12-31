@@ -11,6 +11,8 @@ use repoplane_proto::api::{
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use repoplane_proto::inventory::{ObservedHead, RepoSnapshot, UnreadKind};
 use repoplane_proto::rule::{ApplyRules, Change, RuleSpec};
+use repoplane_proto::scan::work::{Evaluated, Observation, PlanScan, RecordScan, TargetResult};
+use repoplane_proto::scan::{CheckVerdict, Outcome, RequestScan, Scan, Verdict};
 use repoplane_store::{RepoFilter, Store, StoreError};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -45,6 +47,9 @@ async fn runs() {
     a_refresh_remembers_whether_the_inventory_was_known(&store).await;
     rules_apply_by_name_and_version_what_changes(&store).await;
     a_rule_batch_is_all_or_nothing(&store).await;
+    concurrent_applies_each_report_what_they_wrote(&store).await;
+    a_scan_evaluates_once_per_revision(&store).await;
+    a_verdict_is_on_the_newest_head(&store).await;
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, Store) {
@@ -1270,6 +1275,20 @@ async fn rules_apply_by_name_and_version_what_changes(store: &Store) {
         Err(StoreError::NotFound(_))
     ));
 
+    // An empty batch is refused, pruning or not: it never deletes every rule.
+    for prune in [true, false] {
+        assert!(matches!(
+            store
+                .apply_rules(&ApplyRules {
+                    rules: vec![],
+                    prune
+                })
+                .await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert_eq!(store.rules().await.unwrap().len(), 1);
+
     // A name deleted and written again is a new rule.
     let a = store
         .apply_rules(&ApplyRules {
@@ -1317,4 +1336,549 @@ async fn a_rule_batch_is_all_or_nothing(store: &Store) {
         .unwrap_err();
     assert!(e.to_string().contains("given twice"), "{e}");
     assert!(store.rules().await.unwrap().is_empty());
+}
+
+/// A started scan, as its workflow sees it: its rules, and every slice's targets.
+struct Plan {
+    force: bool,
+    checks: Vec<repoplane_proto::scan::work::ScanCheck>,
+    targets: Vec<RepoSnapshot>,
+}
+
+async fn started(store: &Store, scan: repoplane_proto::id::ScanId) -> Plan {
+    let start = store.start_scan(scan).await.unwrap();
+    let mut targets = Vec::new();
+    for offset in (0..start.repositories).step_by(2) {
+        // Slices of two, to read them as several slices do.
+        targets.extend(
+            store
+                .scan_targets(&repoplane_proto::scan::work::ScanSlice {
+                    scan,
+                    offset,
+                    limit: 2,
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    Plan {
+        force: start.force,
+        checks: start.checks,
+        targets,
+    }
+}
+
+fn verdict(outcome: Outcome) -> Verdict {
+    Verdict {
+        outcome,
+        reason: None,
+        path: None,
+    }
+}
+
+/// A scan's observations for `plan_scan`, from HEADs by forge id.
+fn observed(plan: &Plan, heads: &[ObservedHead]) -> Vec<Observation> {
+    plan.targets
+        .iter()
+        .map(|t| Observation {
+            external_id: t.external_id.clone(),
+            head: heads
+                .iter()
+                .find(|h| h.external_id == t.external_id)
+                .unwrap()
+                .clone(),
+        })
+        .collect()
+}
+
+fn counts(s: &Scan, rule: &str) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let r = s.rules.iter().find(|r| r.rule == rule).unwrap();
+    (
+        r.selected,
+        r.pass,
+        r.fail,
+        r.error,
+        r.incomplete,
+        r.evaluated,
+        r.cached,
+    )
+}
+
+/// Applies of one rule at once, with deletes between them: each answer is the version that
+/// apply wrote, with its own check, never one a later apply wrote.
+async fn concurrent_applies_each_report_what_they_wrote(store: &Store) {
+    let tasks: Vec<_> = (0..64)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                if i % 4 == 3 {
+                    // NotFound when no apply has created it yet, or it is deleted already.
+                    let _ = store.delete_rule("race").await;
+                    return None;
+                }
+                let path = format!("file{i}");
+                let a = store
+                    .apply_rules(&ApplyRules {
+                        rules: vec![rule(&format!(
+                            r#"{{"name": "race", "check": {{"file": "exists", "path": "{path}"}}}}"#
+                        ))],
+                        prune: false,
+                    })
+                    .await
+                    .unwrap();
+                Some((path, a.items.into_iter().next().unwrap()))
+            })
+        })
+        .collect();
+    let mut versions = std::collections::HashSet::new();
+    for t in tasks {
+        if let Some((path, applied)) = t.await.unwrap() {
+            assert_ne!(applied.change, Change::Deleted);
+            assert_eq!(applied.rule.check.path, [path]);
+            assert!(
+                versions.insert(applied.rule.version),
+                "a version reported twice"
+            );
+        }
+    }
+    assert_eq!(versions.len(), 48);
+    let _ = store.delete_rule("race").await;
+}
+
+async fn verdicts(store: &Store, c: &Connection, rule: &str) -> Vec<(String, CheckVerdict)> {
+    let mut v: Vec<_> = store
+        .repositories(&RepoFilter {
+            connection: Some(c.id),
+            limit: 100,
+            rule: Some(rule.into()),
+            ..RepoFilter::default()
+        })
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|r| (r.external_id, r.check.unwrap().verdict))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// A scan freezes each rule's targets when requested; what the forge would not let it read is
+/// incomplete, an empty repository is the empty tree, and a revision already evaluated is not
+/// evaluated again: a second scan of unchanged HEADs evaluates nothing. A forced one does; a
+/// branch that moved while it ran is superseded; a verdict on a HEAD seen to move since is
+/// stale. A selector that cannot decide some repositories counts them, it is not refused.
+async fn a_scan_evaluates_once_per_revision(store: &Store) {
+    let c = connection_of(store, "q-scan", ForgeKind::Forgejo).await;
+    let empty = RepoSnapshot {
+        empty: true,
+        ..repo("blank", "main", &[])
+    };
+    reconcile(
+        store,
+        &c,
+        &[
+            repo("api", "main", &["node"]),
+            repo("locked", "main", &["node"]),
+            empty,
+        ],
+    )
+    .await;
+    let c = store.connection(&c.name).await.unwrap();
+    store
+        .apply_rules(&ApplyRules {
+            rules: vec![
+                rule(r#"{"name": "readme", "check": {"file": "exists", "path": "README.md"}}"#),
+                rule(r#"{"name": "no-env", "select": {"topic": "node"}, "check": {"file": "absent", "glob": "**/.env"}}"#),
+            ],
+            prune: false,
+        })
+        .await
+        .unwrap();
+
+    let s = store
+        .request_scan(&c, &RequestScan::default())
+        .await
+        .unwrap();
+    assert_eq!(s.status, RunStatus::Queued);
+    assert!(s.inventory_known);
+    assert_eq!(counts(&s, "readme").0, 3);
+    assert_eq!(counts(&s, "no-env").0, 2);
+    let plan = started(store, s.id).await;
+    assert!(!plan.force);
+    assert_eq!(plan.checks.len(), 2);
+    assert_eq!(plan.targets.len(), 3);
+    let blank = ObservedHead {
+        head: None,
+        ..head("blank", "main", '0')
+    };
+    let heads = [head("api", "main", 'a'), unread("locked", "main"), blank];
+    let p = PlanScan {
+        scan: s.id,
+        force: false,
+        checks: plan.checks.iter().map(|k| k.version).collect(),
+        targets: observed(&plan, &heads),
+    };
+    let todos = store.plan_scan(&p).await.unwrap();
+    let todo_of = |id: &str| {
+        let k = plan
+            .targets
+            .iter()
+            .position(|t| t.external_id == id)
+            .unwrap() as u32;
+        todos.iter().find(|t| t.target == k).cloned()
+    };
+    assert_eq!(todo_of("api").unwrap().rules.len(), 2);
+    assert_eq!(todo_of("blank").unwrap().revision, "empty");
+    assert!(
+        todo_of("locked").is_none(),
+        "an unread repository is not evaluated"
+    );
+    // Recorded: api passes both, the empty repository has no README.
+    let readme = plan
+        .checks
+        .iter()
+        .position(|k| k.check.path == ["README.md"])
+        .unwrap() as u16;
+    let results: Vec<TargetResult> = todos
+        .iter()
+        .map(|t| {
+            let target = &plan.targets[t.target as usize];
+            TargetResult {
+                external_id: target.external_id.clone(),
+                observed: t.revision.clone(),
+                evaluated: Evaluated::Tree {
+                    revision: t.revision.clone(),
+                    verdicts: t
+                        .rules
+                        .iter()
+                        .map(|&r| {
+                            let o = if target.external_id == "blank" && r == readme {
+                                Outcome::Fail
+                            } else {
+                                Outcome::Pass
+                            };
+                            (r, verdict(o))
+                        })
+                        .collect(),
+                },
+            }
+        })
+        .collect();
+    let record = RecordScan {
+        scan: s.id,
+        checks: p.checks.clone(),
+        results,
+    };
+    store.record_scan(&record).await.unwrap();
+    store.record_scan(&record).await.unwrap(); // a repeat changes nothing
+    store.finish_scan(s.id).await.unwrap();
+    let done = store.scan(s.id).await.unwrap();
+    assert_eq!(done.status, RunStatus::Succeeded);
+    assert_eq!(counts(&done, "readme"), (3, 1, 1, 0, 1, 2, 0));
+    assert_eq!(counts(&done, "no-env"), (2, 1, 0, 0, 1, 1, 0));
+    let findings = &done
+        .rules
+        .iter()
+        .find(|r| r.rule == "readme")
+        .unwrap()
+        .findings;
+    let named: Vec<_> = findings
+        .iter()
+        .map(|f| (f.full_name.as_str(), f.outcome))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("org/blank", Outcome::Fail),
+            ("org/locked", Outcome::Unread)
+        ]
+    );
+    assert_eq!(
+        verdicts(store, &c, "readme").await,
+        [
+            ("api".into(), CheckVerdict::Pass),
+            ("blank".into(), CheckVerdict::Fail),
+            ("locked".into(), CheckVerdict::Unread)
+        ]
+    );
+    let failing = store
+        .repositories(&RepoFilter {
+            connection: Some(c.id),
+            limit: 100,
+            rule: Some("readme".into()),
+            verdict: Some(CheckVerdict::Fail),
+            ..RepoFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(failing.items.len(), 1);
+
+    // A finished scan says what it saw: renamed since, the repository keeps the name the scan
+    // knew it by there.
+    let fleet = |blank: &str| {
+        [
+            repo("api", "main", &["node"]),
+            repo("locked", "main", &["node"]),
+            RepoSnapshot {
+                empty: true,
+                full_name: format!("org/{blank}"),
+                ..repo("blank", "main", &[])
+            },
+        ]
+    };
+    reconcile(store, &c, &fleet("renamed")).await;
+    assert_eq!(store.scan(s.id).await.unwrap(), done);
+    reconcile(store, &c, &fleet("blank")).await;
+
+    // Unchanged HEADs: everything cached, nothing to evaluate.
+    let again = store
+        .request_scan(&c, &RequestScan::default())
+        .await
+        .unwrap();
+    let plan2 = started(store, again.id).await;
+    let todos = store
+        .plan_scan(&PlanScan {
+            scan: again.id,
+            force: false,
+            checks: plan2.checks.iter().map(|k| k.version).collect(),
+            targets: observed(&plan2, &heads),
+        })
+        .await
+        .unwrap();
+    assert!(todos.is_empty(), "{todos:?}");
+    store.finish_scan(again.id).await.unwrap();
+    let again = store.scan(again.id).await.unwrap();
+    assert_eq!(counts(&again, "readme"), (3, 1, 1, 0, 1, 0, 2));
+
+    // A HEAD seen to move since the latest scan: its verdict is stale.
+    let (h, _) = refresh(store, &c, Selector::default()).await;
+    store
+        .record_heads(h, &[head("blank", "main", 'f')])
+        .await
+        .unwrap();
+    assert_eq!(
+        verdicts(store, &c, "readme").await,
+        [
+            ("api".into(), CheckVerdict::Pass),
+            ("blank".into(), CheckVerdict::Stale),
+            ("locked".into(), CheckVerdict::Unread)
+        ]
+    );
+
+    // Forced: evaluated again; api's branch moved while it ran.
+    let forced = store
+        .request_scan(
+            &c,
+            &RequestScan {
+                rules: vec!["readme".into()],
+                force: true,
+            },
+        )
+        .await
+        .unwrap();
+    let plan3 = started(store, forced.id).await;
+    assert!(plan3.force);
+    let checks: Vec<_> = plan3.checks.iter().map(|k| k.version).collect();
+    let todos = store
+        .plan_scan(&PlanScan {
+            scan: forced.id,
+            force: true,
+            checks: checks.clone(),
+            targets: observed(&plan3, &heads),
+        })
+        .await
+        .unwrap();
+    assert_eq!(todos.len(), 2);
+    let api = todos
+        .iter()
+        .find(|t| plan3.targets[t.target as usize].external_id == "api")
+        .unwrap();
+    store
+        .record_scan(&RecordScan {
+            scan: forced.id,
+            checks,
+            results: vec![
+                TargetResult {
+                    external_id: "api".into(),
+                    observed: api.revision.clone(),
+                    evaluated: Evaluated::Tree {
+                        revision: "b".repeat(40),
+                        verdicts: vec![(0, verdict(Outcome::Pass))],
+                    },
+                },
+                TargetResult {
+                    // Its fetch refused: said once, for every check it had left.
+                    external_id: "blank".into(),
+                    observed: "empty".into(),
+                    evaluated: Evaluated::Unfetched(Verdict {
+                        outcome: Outcome::Unread,
+                        reason: Some("403 refused".into()),
+                        path: None,
+                    }),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    store.finish_scan(forced.id).await.unwrap();
+    let forced = store.scan(forced.id).await.unwrap();
+    let r = &forced.rules[0];
+    assert_eq!(
+        (r.pass, r.incomplete),
+        (0, 3),
+        "superseded, and blank and locked: {r:?}"
+    );
+    assert!(r.findings.iter().any(|f| f.outcome == Outcome::Superseded));
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.full_name == "org/blank" && f.outcome == Outcome::Unread),
+        "{:?}",
+        r.findings
+    );
+
+    // A rule whose selector the connection cannot answer: counted, not refused.
+    let ado = connection_of(store, "q-scan-ado", ForgeKind::Azuredevops).await;
+    reconcile(
+        store,
+        &ado,
+        &[RepoSnapshot {
+            topics: None,
+            ..repo("x", "main", &[])
+        }],
+    )
+    .await;
+    let ado = store.connection(&ado.name).await.unwrap();
+    let s = store
+        .request_scan(&ado, &RequestScan::default())
+        .await
+        .unwrap();
+    let no_env = s.rules.iter().find(|r| r.rule == "no-env").unwrap();
+    assert_eq!((no_env.selected, no_env.unselected), (0, 1));
+    assert!(no_env.unselected_reason.is_some());
+
+    store.delete_rule("readme").await.unwrap();
+    store.delete_rule("no-env").await.unwrap();
+}
+
+/// One scan of `rule` over `c`, reading `head`, every check it evaluates passing.
+async fn scan_reading(store: &Store, c: &Connection, rule: &str, h: ObservedHead) {
+    let s = store
+        .request_scan(
+            c,
+            &RequestScan {
+                rules: vec![rule.into()],
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    let plan = started(store, s.id).await;
+    let checks: Vec<_> = plan.checks.iter().map(|k| k.version).collect();
+    let todos = store
+        .plan_scan(&PlanScan {
+            scan: s.id,
+            force: false,
+            checks: checks.clone(),
+            targets: observed(&plan, std::slice::from_ref(&h)),
+        })
+        .await
+        .unwrap();
+    let results = todos
+        .iter()
+        .map(|t| TargetResult {
+            external_id: plan.targets[t.target as usize].external_id.clone(),
+            observed: t.revision.clone(),
+            evaluated: Evaluated::Tree {
+                revision: t.revision.clone(),
+                verdicts: t
+                    .rules
+                    .iter()
+                    .map(|&r| (r, verdict(Outcome::Pass)))
+                    .collect(),
+            },
+        })
+        .collect();
+    store
+        .record_scan(&RecordScan {
+            scan: s.id,
+            checks,
+            results,
+        })
+        .await
+        .unwrap();
+    store.finish_scan(s.id).await.unwrap();
+}
+
+/// A verdict is on the HEAD the inventory holds: a scan records the HEADs it reads, as a
+/// refresh does, so a scan newer than the last refresh is not stale, a newer refresh makes it
+/// stale, an older read (a late refresh, a slow scan) replaces nothing, and a repository seen
+/// empty since, or whose default branch changed, has a stale verdict.
+async fn a_verdict_is_on_the_newest_head(store: &Store) {
+    let c = connection_of(store, "q-fresh", ForgeKind::Forgejo).await;
+    reconcile(store, &c, &[repo("r", "main", &[])]).await;
+    store
+        .apply_rules(&ApplyRules {
+            rules: vec![rule(
+                r#"{"name": "fresh", "check": {"file": "exists", "path": "README.md"}}"#,
+            )],
+            prune: false,
+        })
+        .await
+        .unwrap();
+    let now = async || verdicts(store, &c, "fresh").await[0].1;
+    let read = async |h: ObservedHead| {
+        let (id, _) = refresh(store, &c, Selector::default()).await;
+        store.record_heads(id, &[h]).await.unwrap();
+    };
+
+    read(head_at("r", "main", 'a', 10)).await; // a sync records A
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'b', 20)).await; // a push, then a check
+    assert_eq!(
+        now().await,
+        CheckVerdict::Pass,
+        "the scan is newer than the sync"
+    );
+    read(head_at("r", "main", 'c', 30)).await;
+    assert_eq!(
+        now().await,
+        CheckVerdict::Stale,
+        "a sync newer than the scan"
+    );
+
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'd', 40)).await;
+    read(head_at("r", "main", 'c', 35)).await; // a refresh that read before the scan
+    assert_eq!(
+        now().await,
+        CheckVerdict::Pass,
+        "a late refresh replaces nothing"
+    );
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'e', 38)).await; // a slow scan
+    assert_eq!(heads_of(store, &c).await[0].1, Some("d".repeat(40)));
+    assert_eq!(
+        now().await,
+        CheckVerdict::Stale,
+        "a scan older than the HEAD held"
+    );
+
+    scan_reading(store, &c, "fresh", head_at("r", "main", 'f', 50)).await;
+    assert_eq!(now().await, CheckVerdict::Pass);
+    read(ObservedHead {
+        head: None,
+        ..head_at("r", "main", '0', 60)
+    })
+    .await;
+    assert_eq!(now().await, CheckVerdict::Stale, "seen empty since");
+
+    scan_reading(store, &c, "fresh", head_at("r", "main", '9', 70)).await;
+    assert_eq!(now().await, CheckVerdict::Pass);
+    reconcile(store, &c, &[repo("r", "trunk", &[])]).await;
+    assert_eq!(
+        now().await,
+        CheckVerdict::Stale,
+        "the default branch changed"
+    );
+
+    store.delete_rule("fresh").await.unwrap();
 }

@@ -96,6 +96,7 @@ Campaigns will need all of this: waiting for merges, waves, pausing.
 |---|---|
 | `ReconcileWorkflow` (`sync --no-heads`, and a sync's first step) | `start_reconcile` → `list_page` for the first page → `record_page`. If that page said how many pages there are, every other page is scheduled at once; otherwise they are walked one by one. Pages are recorded one after another either way. Then `unseen` → `LookupsWorkflow` children of at most 1,000 ids, all at once, each looking up every id at once and recording the ones still there → `finish_reconcile`, which marks the rest inaccessible. Marking happens only after the whole listing and the lookups succeeded (ADR 0005). |
 | `RefreshHeadsWorkflow` (a sync's second step, or `POST /v1/connections/{c}/head-refreshes`) | Started only when there are targets: a refresh with none is recorded succeeded when it is requested. `start_refresh` (targets fixed at request) → `ReadHeadsWorkflow` children of at most 1,000 targets, all at once, each with one `read_head` per target at once, then `record_heads` (target-scoped, branch-guarded, each target counted once) → `finish_refresh` |
+| `ScanWorkflow` (`check`, or `POST /v1/connections/{c}/scans`) | Started only when a rule selected something: the rules' versions and each rule's targets are frozen when the scan is requested. `start_scan` (the checks, and how many repositories) → `ScanSliceWorkflow` children, all at once, each: `scan_targets` (its repositories, by offset in the frozen set) → `read_head` per repository at once → `plan_scan` (records each observation as a refresh does, reuses the results its revision already has) → `evaluate` per repository left (a depth-1 fetch and `ls-tree`, on the worker; verdicts and evidence only) → `record_scan`, in batches of at most 512 KiB → `finish_scan`. A slice is sized so its history stays under 16 MiB: at most 500 repositories, fewer as the checks grow (each check at most 4 KiB, each verdict's evidence at most 1,000 characters); no payload holds every target, nor a rule list per target |
 | `SyncWorkflow` (`sync`) | `start_sync` → `ReconcileWorkflow` → `sync_heads` → `RefreshHeadsWorkflow` (when there is a HEAD to read) → `finish_sync`. The API checks the optional selector and stores it with the sync before starting it; `sync_heads` requests the refresh once, choosing from the inventory the reconcile just recorded (every active repository without a selector). Each child runs under its own run id. A failing step fails the sync with the step's reason (ADR 0013). |
 
 Workflows size no batches for speed. They schedule every page, lookup and HEAD read at once,
@@ -202,8 +203,11 @@ How the remote is built:
   never in the URL or on the command line.
 - git runs with a clean environment: no global or system config, no prompts; only proxy and CA
   variables pass through.
-- Empty and disabled repositories cost no call. An empty one is observed with no HEAD; a
-  disabled one is reported unread, as a refused read is, and keeps the HEAD it had.
+- Every repository is asked, whatever its listing said: a repository listed as empty may have
+  its first commit since, and only git's answer (no ref) observes it with no HEAD. One listed
+  with no default branch is asked for `HEAD` alone: commits there now leave it unread until a
+  reconcile records the branch. A disabled one costs no call: it is reported unread, as a
+  refused read is, and keeps the HEAD it had.
 
 Measured on the reseeded sandboxes (median of three syncs, 2026-10-06), reading the HEADs takes
 20.9 s for 2,139 repositories on GitHub, 8.7 s for 599 on GitLab and 18.6 s for 2,144 on Azure
@@ -248,7 +252,8 @@ claim.
 
 A UUIDv7 written as a type prefix and 26 characters of Crockford base32, such as
 `rec_06G9N084KXVH9BQD3DW01R4TA4`. It says what it names, sorts by creation, and cannot be
-misread (no `I`, `L`, `O` or `U`). The prefixes are `org_`, `con_`, `rep_`, `rec_` and `hrf_`. A
+misread (no `I`, `L`, `O` or `U`). The prefixes are `org_`, `con_`, `rep_`, `rec_`, `hrf_`, `syn_`,
+`scn_`, `rul_` and `rlv_` (a rule's version). A
 run's id is also its Temporal workflow id.
 
 ## Secrets

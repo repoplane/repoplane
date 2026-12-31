@@ -919,6 +919,33 @@ pub struct Expected {
     pub unreadable: bool,
 }
 
+/// The paths of every file in a declared repository's tree, as the fleet's sources hold it;
+/// none for an empty one.
+pub fn tree_of(e: &Expected, empty: bool) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if !empty {
+        let root = fleets_dir().join(e.fleet).join("repos").join(&e.fleet_path);
+        walk(&root, &root, &mut out);
+    }
+    out
+}
+
 /// How many of `want`'s repositories a refresh cannot read.
 pub fn unreadable_count(want: &BTreeMap<String, Expected>) -> i64 {
     want.values().filter(|e| e.unreadable).count() as i64

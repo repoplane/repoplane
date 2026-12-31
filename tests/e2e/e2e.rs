@@ -9,12 +9,14 @@ use anyhow::Context;
 
 use forgelab::forge::Settings;
 use repoplane_e2e::{
-    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, unreadable_count,
-    workspace_root,
+    ForgeProxy, ForgeSide, Report, Stack, compare, expected, note, sandbox, tree_of,
+    unreadable_count, workspace_root,
 };
 use repoplane_proto::ForgeKind;
+use repoplane_proto::api::Repository;
 use repoplane_proto::api::{HeadRefresh, Reconcile, RepositoryStatus, Sync};
 use repoplane_proto::rule::{AppliedRules, Change, Rule, RuleList};
+use repoplane_proto::scan::Scan;
 
 type Scenario<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>>;
 
@@ -79,6 +81,11 @@ async fn inventory() {
             "rules apply from a file, by name",
             false,
             Box::pin(rules_apply(&s)),
+        ),
+        (
+            "check evaluates the rules, then reuses what it found",
+            false,
+            Box::pin(check_rules(&s)),
         ),
         (
             "head refresh reads only its targets",
@@ -559,6 +566,129 @@ async fn rules_apply(s: &Suite) -> anyhow::Result<()> {
     s.stack.cli(&["rule", "delete", "e2e-codeowners"]).await?;
     let left: RuleList = s.stack.cli_json(&["rule", "list"]).await?;
     anyhow::ensure!(left.items.is_empty(), "left: {:?}", left.items);
+    Ok(())
+}
+
+/// `check` against the fleets: each rule's verdict on each repository as the fleets' sources
+/// say, read here with plain file tests, not the evaluator under test. A failure exits 4 under
+/// --fail-on-violation; a second check of unchanged HEADs evaluates nothing; `repo list
+/// --verdict` lists exactly what failed.
+async fn check_rules(s: &Suite) -> anyhow::Result<()> {
+    let want = expected(&s.side)?;
+    let empty: std::collections::BTreeSet<String> = repoplane_e2e::FLEETS
+        .iter()
+        .flat_map(|f| {
+            let lock = std::fs::read_to_string(
+                repoplane_e2e::fleets_dir().join(f).join("fleet.lock.json"),
+            )
+            .expect("a fleet lock");
+            let v: serde_json::Value = serde_json::from_str(&lock).expect("a fleet lock");
+            v["repos"]
+                .as_array()
+                .expect("repos")
+                .iter()
+                .filter(|r| r["empty"] == true)
+                .map(|r| s.side.full_name(r["name"].as_str().unwrap()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let failing = |test: &dyn Fn(&[String]) -> bool| -> std::collections::BTreeSet<String> {
+        want.iter()
+            .filter(|(_, e)| !e.unreadable)
+            .filter(|(name, e)| test(&tree_of(e, empty.contains(*name))))
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    let no_readme = failing(&|t| !t.iter().any(|p| p == "README.md"));
+    let package = failing(&|t| {
+        t.iter()
+            .any(|p| p.rsplit('/').next() == Some("package.json"))
+    });
+    anyhow::ensure!(
+        !no_readme.is_empty() && !package.is_empty(),
+        "the fleets give both rules failures"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("rules.yaml");
+    std::fs::write(
+        &file,
+        "- name: e2e-readme\n  check: { file: exists, path: README.md }\n- name: e2e-no-package\n  check: { file: absent, glob: \"**/package.json\" }\n",
+    )?;
+    let path = file.to_str().context("a temporary path in UTF-8")?;
+    s.stack.cli(&["rule", "apply", "-f", path]).await?;
+
+    let check = [
+        "check",
+        s.connection.as_str(),
+        "--fail-on-violation",
+        "--timeout",
+        "20m",
+    ];
+    let (code, report, err): (_, Report<Scan>, _) = s.stack.cli_exit(&check).await?;
+    anyhow::ensure!(
+        code == Some(4),
+        "a rule fails somewhere: exit {code:?}\n{err}"
+    );
+    let scan = report.one()?;
+    for (rule, expected) in [("e2e-readme", &no_readme), ("e2e-no-package", &package)] {
+        let listed: std::collections::BTreeSet<String> = s
+            .stack
+            .cli_json::<Report<Repository>>(&[
+                "repo",
+                "list",
+                &s.connection,
+                "--rule",
+                rule,
+                "--verdict",
+                "fail",
+            ])
+            .await?
+            .items
+            .into_iter()
+            .map(|r| r.full_name)
+            .filter(|n| want.contains_key(n))
+            .collect();
+        anyhow::ensure!(
+            &listed == expected,
+            "{rule}: failing {listed:?}, want {expected:?}"
+        );
+        let r = scan
+            .rules
+            .iter()
+            .find(|r| r.rule == rule)
+            .context("the rule's row")?;
+        anyhow::ensure!(
+            r.incomplete == unreadable_count(&want) && r.error == 0,
+            "{rule}: {r:?}"
+        );
+    }
+    anyhow::ensure!(
+        err.contains("e2e-no-package fails on"),
+        "failures are named on stderr: {err}"
+    );
+
+    // Unchanged HEADs: nothing evaluated again.
+    let (code, report, err): (_, Report<Scan>, _) = s.stack.cli_exit(&check).await?;
+    anyhow::ensure!(code == Some(4), "exit {code:?}\n{err}");
+    let again = report.one()?;
+    for r in &again.rules {
+        anyhow::ensure!(
+            r.evaluated == 0 && r.cached == r.pass + r.fail && r.cached > 0,
+            "a second check evaluates nothing: {r:?}"
+        );
+    }
+    let (code, table, _) = s
+        .stack
+        .cli_raw(&["run", "show", &again.id.to_string()])
+        .await?;
+    anyhow::ensure!(
+        code == Some(0) && table.contains("e2e-no-package") && table.contains("COMPLIANT"),
+        "run show {code:?}:\n{table}"
+    );
+
+    s.stack.cli(&["rule", "delete", "e2e-readme"]).await?;
+    s.stack.cli(&["rule", "delete", "e2e-no-package"]).await?;
     Ok(())
 }
 
@@ -1785,8 +1915,9 @@ async fn until_listed(
 
 /// A HEAD describes a branch. When the default branch changes, the recorded HEAD described the
 /// old one: the next reconcile clears it, and the next head refresh reads the new branch's. A
-/// refresh that finds the recorded branch gone (changed since the last reconcile) leaves the
-/// repository unread and keeps its HEAD, never recording "no HEAD" as for an empty one.
+/// refresh that finds the default branch changed since the last reconcile (the recorded one
+/// still there, or gone) leaves the repository unread and keeps its HEAD, never recording the
+/// old branch's commit, nor "no HEAD" as for an empty one.
 async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
     let sha = s
         .side
@@ -1853,6 +1984,25 @@ async fn default_branch_changed(s: &Suite) -> anyhow::Result<()> {
         )
         .await?;
     until_listed(s, &name, |r| r.default_branch.as_deref() == Some("main")).await?;
+    // The recorded branch is still there, at another commit than main's: its commit is not the
+    // HEAD, and a refresh says the default branch moved.
+    let h = s.stack.refresh_only(&s.connection, "compliant").await?;
+    let why = h
+        .unread_repositories
+        .iter()
+        .find(|u| u.full_name == name)
+        .map(|u| u.reason.clone());
+    anyhow::ensure!(
+        h.unread == 1
+            && h.observed == 0
+            && why
+                .as_deref()
+                .is_some_and(|w| w.contains("the default branch is now main")),
+        "a refresh after the default branch moved back to main: observed {}, unread {}, why \
+         {why:?}",
+        h.observed,
+        h.unread
+    );
     env.forge.delete_branch("compliant", "e2e-default").await?;
     let h = s.stack.refresh_only(&s.connection, "compliant").await?;
     let why = h

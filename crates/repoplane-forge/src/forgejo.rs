@@ -15,9 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{Class, ForgeError};
 use crate::git::{self, GitAuth};
 use crate::http::{HttpClient, Transport, classify_generic, header};
-use crate::{
-    Listed, Lister, Page, Token, escape_segment, link, numeric_id, readable_branch, within,
-};
+use crate::{Listed, Lister, Page, Token, escape_segment, link, numeric_id, within};
 
 const FORGE: &str = "forgejo";
 const PAGE_SIZE: u32 = 50;
@@ -172,6 +170,10 @@ impl Lister for Forgejo {
         git::heads(FORGE, remotes, &self.git).await
     }
 
+    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
+    }
+
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than
     /// mistaken for a deletion.
     async fn get(&self, external_id: &str) -> Result<Option<Listed>, ForgeError> {
@@ -189,18 +191,15 @@ impl Lister for Forgejo {
 impl Forgejo {
     /// `{base}/{owner}/{repo}.git`, built from the configured base, never from a URL the forge
     /// sent: the credential only ever goes to the host the connection names.
-    fn remote(&self, s: &RepoSnapshot) -> Result<Option<git::Remote>, ForgeError> {
-        let Some(branch) = readable_branch(s) else {
-            return Ok(None);
-        };
+    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
         let (owner, name) = s
             .full_name
             .split_once('/')
             .ok_or_else(|| ForgeError::protocol(FORGE, format!("full name {:?}", s.full_name)))?;
-        Ok(Some(git::Remote {
+        Ok(git::Remote {
             url: git::remote_url(&self.base, &[owner, &format!("{name}.git")])?,
-            branch: branch.to_string(),
-        }))
+            branch: s.default_branch.clone(),
+        })
     }
 }
 
@@ -348,13 +347,14 @@ mod tests {
         }
         .into_listed()
         .snapshot;
-        let r = f.remote(&s).unwrap().unwrap();
+        let r = f.remote(&s).unwrap();
         assert_eq!(r.url.as_str(), "http://f/acme/my%20repo.git");
-        assert_eq!(r.branch, "main");
+        assert_eq!(r.branch.as_deref(), Some("main"));
         s.empty = true;
-        assert!(
-            f.remote(&s).unwrap().is_none(),
-            "an empty repository costs no request"
+        assert_eq!(
+            f.remote(&s).unwrap().branch.as_deref(),
+            Some("main"),
+            "empty as listed: asked all the same"
         );
     }
 

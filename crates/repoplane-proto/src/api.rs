@@ -158,6 +158,9 @@ pub struct Repository {
     pub status: RepositoryStatus,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
+    /// With `?rule=`: the rule's current verdict on this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::scan::RepoCheck>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

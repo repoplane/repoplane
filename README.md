@@ -53,13 +53,14 @@ connection add <forge> --name <name> --org <org> [--base-url <url>] [--queue <qu
 connection list
 connection show <connection>
 sync [<connection>] [selector] [--no-heads] [--async] [--timeout 30m] [--require-complete]
-repo list [<connection>] [selector] [--include-inaccessible] [--wide] [--require-complete]
+repo list [<connection>] [selector] [--include-inaccessible] [--wide] [--rule <rule> [--verdict <v>]] [--require-complete]
+check [<connection>] [--rule <rule>]... [--force] [--async] [--timeout 30m] [--require-complete] [--fail-on-violation]
 rule apply -f <file> [--prune]
 rule list
 rule show <rule>
 rule delete <rule>
 run show <id>
-run wait <id> [--timeout 30m] [--require-complete]
+run wait <id> [--timeout 30m] [--require-complete] [--fail-on-violation]
 status
 ```
 
@@ -128,8 +129,28 @@ the others are left alone unless `--prune`, and one rule that is not valid appli
 ```
 
 Every change to a rule records an immutable version; a rule applied as it is changes nothing.
-Rules are not evaluated yet: scans and `repoplane check` come next
-([design](docs/design/check-rules.md)).
+
+**`check`** evaluates the rules: one scan per connection (`scn_…`), each rule's repositories
+chosen by its selector from the inventory, each repository read at its default-branch HEAD now
+and fetched at depth 1 over git. A revision a rule already checked is not checked again
+(`--force` does), so a second `check` of a quiet fleet costs one `ls-remote` per repository and
+no fetch. It prints a row per rule and connection, and names each failure on stderr:
+
+```text
+RULE         CONNECTION  STATUS    SELECTED  PASS  FAIL  ERROR  INCOMPLETE  EVALUATED  CACHED  COVERAGE  COMPLIANT  RUN
+codeowners   lab         partial   80        72    5     1      2           10         67      77/80     72/77      scn_…
+```
+
+COVERAGE is what passed or failed over what the rule selected; COMPLIANT, what passed over
+that. A repository the forge would not let the scan read, whose default branch is gone, or
+whose branch moved while it ran is INCOMPLETE, whatever earlier scans found; ERROR is a check
+that could not run (a fetch that timed out) and is tried again next time. A rule whose selector
+a connection cannot answer (a topic on Azure DevOps) is not refused, as a command's `--topic`
+is: it is counted, and leaves that rule incomplete. Exit codes are those of `sync`, and 4 under
+`--fail-on-violation` when a rule failed somewhere (a failed scan, 1, and a timeout, 3, come
+first). `repo list --rule codeowners` adds each repository's current VERDICT (pass, fail, error,
+`stale` once its HEAD or the rule has changed since, unchecked, or unread), and `--verdict fail`
+lists only those. A verdict carries evidence, never content: a reason code and a path.
 
 **Selectors** choose repositories from the inventory, for `repo list` and `sync` (and later for
 check rules): `--topic node`, `--name '*-starter'` (the last path segment, `*` for any
@@ -145,7 +166,7 @@ reason, and leave the answer `partial`
 **Runs** outlive the command that starts them. Each command prints the id of the run it started
 on stderr before it waits (stdout keeps the result, so `-o json` stays one document), so a wait
 cut short by `--timeout` (exit 3; the run goes on) or by a lost terminal is picked up again with
-`repoplane run wait <id>`. `run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`)
+`repoplane run wait <id>`. `run show <id>` shows any reconcile (`rec_…`), head refresh (`hrf_…`), scan (`scn_…`)
 or sync (`syn_…`) as it is now, as the command that started it shows it: its row, and with
 `-o json` its report. `run wait` exits 0 when the run succeeded and 1 when
 it failed; with `--require-complete`, as the command that started it would have. A command given

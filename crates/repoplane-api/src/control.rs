@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use repoplane_flow::activities::{
-    ReconcileFailed, RecordHeads, RecordPage, RefreshFailed, SyncFailed,
+    PlanScan, ReconcileFailed, RecordHeads, RecordPage, RecordScan, RefreshFailed, ScanFailed,
+    ScanSlice, ScanStart, SyncFailed, Todo,
 };
-use repoplane_proto::id::{HeadRefreshId, ReconcileId, SyncId};
-use repoplane_proto::inventory::{HeadTarget, SyncHeads, UnseenRepo};
+use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot, SyncHeads, UnseenRepo};
 use repoplane_store::{Store, StoreError};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -151,6 +152,63 @@ impl ControlActivities {
         id: SyncId,
     ) -> Result<(), ActivityError> {
         self.store.finish_sync(id).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::StartScan)]
+    pub async fn start_scan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        id: ScanId,
+    ) -> Result<ScanStart, ActivityError> {
+        self.store.start_scan(id).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::ScanTargets)]
+    pub async fn scan_targets(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ScanSlice,
+    ) -> Result<Vec<RepoSnapshot>, ActivityError> {
+        self.store.scan_targets(&input).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::PlanScan)]
+    pub async fn plan_scan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PlanScan,
+    ) -> Result<Vec<Todo>, ActivityError> {
+        self.store.plan_scan(&input).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::RecordScan)]
+    pub async fn record_scan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordScan,
+    ) -> Result<(), ActivityError> {
+        self.store.record_scan(&input).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::FinishScan)]
+    pub async fn finish_scan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        id: ScanId,
+    ) -> Result<(), ActivityError> {
+        self.store.finish_scan(id).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::FailScan)]
+    pub async fn fail_scan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ScanFailed,
+    ) -> Result<(), ActivityError> {
+        self.store
+            .fail_scan(input.scan, &input.message)
+            .await
+            .map_err(failure)
     }
 
     #[activity(definition = repoplane_flow::activities::control_defs::FailSync)]

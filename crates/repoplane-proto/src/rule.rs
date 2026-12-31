@@ -11,15 +11,18 @@ use crate::id::{RuleId, RuleVersionId};
 /// What a check means, as the worker evaluates it. A change to that meaning (a bug fix
 /// included) bumps it, which makes results recorded under the earlier one history: a worker
 /// refuses a check of a version it does not implement rather than guess.
-pub const EVALUATOR_VERSION: i32 = 1;
+/// 2: a `file` check matches files only (links included), never a directory; a glob's `?` is
+/// one character, not one byte.
+pub const EVALUATOR_VERSION: i32 = 2;
 
 /// What a `file` check asks of the tree.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FileCheck {
-    /// One of the paths is in the tree, or a file matches the glob.
+    /// One of the paths is a file of the tree, or a file matches the glob. A directory is not
+    /// a file; a symbolic link is, whatever it points at.
     Exists,
-    /// None of the paths is in the tree, and no file matches the glob.
+    /// None of the paths is a file of the tree, and no file matches the glob.
     Absent,
 }
 
@@ -36,7 +39,8 @@ pub struct Check {
         deserialize_with = "one_or_many"
     )]
     pub path: Vec<String>,
-    /// A pattern over every path in the tree, `**` crossing directories: `**/.env`.
+    /// A pattern over the path of every file in the tree, `**` crossing directories: `**/.env`.
+    /// `*` and `?` stay within a directory, and count characters, not bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
 }
@@ -83,14 +87,28 @@ impl Check {
         match (path.is_empty(), &glob) {
             (true, None) => Err("a file check needs `path` or `glob`".into()),
             (false, Some(_)) => Err("a file check takes `path` or `glob`, not both".into()),
-            _ => Ok(Check {
-                file: self.file,
-                path,
-                glob,
-            }),
+            _ => {
+                let check = Check {
+                    file: self.file,
+                    path,
+                    glob,
+                };
+                // Every slice of a scan carries every check: their size is bounded, not their
+                // number alone.
+                let size = serde_json::to_vec(&check).map_or(0, |b| b.len());
+                if size > MAX_CHECK_BYTES {
+                    return Err(format!(
+                        "the check is {size} bytes as JSON; at most {MAX_CHECK_BYTES}"
+                    ));
+                }
+                Ok(check)
+            }
         }
     }
 }
+
+/// The most a check may weigh, as canonical JSON.
+pub const MAX_CHECK_BYTES: usize = 4096;
 
 /// A rule as written in a rules file and sent to `PUT /v1/rules`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -111,9 +129,7 @@ impl RuleSpec {
     pub fn canonical(&self) -> Result<RuleSpec, String> {
         let name = &self.name;
         if !valid_name(name) {
-            return Err(format!(
-                "rule {name:?}: a name is 1-63 letters, digits, '-', '_' or '.'"
-            ));
+            return Err(format!("rule {name:?}: a name is {NAME_FORMAT}"));
         }
         if crate::id::looks_like::<crate::id::Rul>(name) {
             return Err(format!(
@@ -144,9 +160,15 @@ impl RuleSpec {
     }
 }
 
-/// A connection's or a rule's name: 1-63 letters, digits, `-`, `_` or `.`.
+/// What [`valid_name`] wants, as errors say it.
+pub const NAME_FORMAT: &str = "1-63 letters, digits, '-', '_' or '.', other than '.' and '..'";
+
+/// A connection's or a rule's name: 1-63 letters, digits, `-`, `_` or `.`, and never `.` or
+/// `..`, which a URL path would resolve away (`/v1/rules/..` is `/v1/`).
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= 63
         && name
             .bytes()
@@ -154,7 +176,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// `PUT /v1/rules`: rules to create or update, matched on their names. With `prune`, every
-/// other rule is deleted, so the batch becomes the whole set.
+/// other rule is deleted, so the batch becomes the whole set. An empty batch is refused.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyRules {
@@ -294,8 +316,11 @@ mod tests {
             ))
         };
         assert!(named("node-engine-22").is_ok());
+        assert!(named("...").is_ok() && named(".github").is_ok());
         for bad in [
             "",
+            ".",
+            "..",
             "a b",
             "a/b",
             &"x".repeat(64),

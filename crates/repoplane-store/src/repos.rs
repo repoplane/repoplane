@@ -5,7 +5,8 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use repoplane_proto::api::{Repository, RepositoryStatus, Selector, Unselected};
 use repoplane_proto::forge::ForgeKind;
-use repoplane_proto::id::{ConnectionId, RepositoryId};
+use repoplane_proto::id::{ConnectionId, RepositoryId, ScanId};
+use repoplane_proto::scan::{CheckVerdict, RepoCheck};
 use uuid::Uuid;
 
 use crate::{Result, Store, StoreError};
@@ -18,6 +19,9 @@ pub struct RepoFilter {
     pub include_inaccessible: bool,
     pub cursor: Option<String>,
     pub limit: i64,
+    /// Each repository's current verdict on this rule, and with `verdict`, only those with it.
+    pub rule: Option<String>,
+    pub verdict: Option<CheckVerdict>,
 }
 
 pub struct RepoPage {
@@ -101,6 +105,11 @@ struct RepoRow {
     status: String,
     first_seen_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
+    verdict: Option<String>,
+    check_reason: Option<String>,
+    check_path: Option<String>,
+    check_scan: Option<Uuid>,
+    check_revision: Option<String>,
 }
 
 impl Store {
@@ -114,17 +123,51 @@ impl Store {
             None => (None, None),
         };
         let sel = SelectorArgs::new(&f.select)?;
+        let rule = match &f.rule {
+            Some(key) => Some(self.rule(key).await?),
+            None => None,
+        };
+        // A repository's verdict on the rule: the outcome of the latest succeeded scan that
+        // selected it, under any version of the rule. A pass or a fail is stale when the rule
+        // has a newer version, or when it is not on the HEAD the inventory holds now: a scan
+        // records the HEADs it reads, so only a newer read (another commit, an empty
+        // repository) or none (the default branch changed) differs from what it checked.
         let rows: Vec<RepoRow> = sqlx::query_as(&format!(
-            "select id, connection_id, external_id, full_name, name, default_branch, archived,
+            "select * from (
+             select id, connection_id, external_id, full_name, name, default_branch, archived,
                     topics, head_sha, head_observed_at, {} as head_read_at, empty, web_url, status,
-                    first_seen_at, last_seen_at
+                    first_seen_at, last_seen_at,
+                    case when $10::uuid is null then null
+                         when k.outcome is null or k.outcome = 'unchecked' then 'unchecked'
+                         when k.outcome in ('pass', 'fail')
+                              and (k.rule_version_id <> $11::uuid
+                                   or head_observed_at is null
+                                   or coalesce(head_sha, 'empty') <> k.revision)
+                              then 'stale'
+                         when k.outcome in ('pass', 'fail', 'error') then k.outcome
+                         else 'unread' end as verdict,
+                    k.reason as check_reason, k.path as check_path, k.scan_id as check_scan,
+                    k.revision as check_revision
              from repositories
+             left join lateral (
+                 select t.outcome, t.reason, t.path, t.scan_id, t.rule_version_id,
+                        coalesce(t.evaluated_revision, t.observed_revision) as revision
+                 from scan_targets t
+                 join scans s on s.id = t.scan_id
+                 join rule_versions v on v.id = t.rule_version_id
+                 where $10::uuid is not null and t.repository_id = repositories.id
+                   and v.rule_id = $10 and s.status = 'succeeded'
+                 order by s.finished_at desc, s.id desc
+                 limit 1
+             ) k on true
              where organization_id = $1
                and ($2::uuid is null or connection_id = $2)
                and ({})
                and ($6 or status = 'active')
-               and ($7::text is null or (full_name, id) > ($7, $8::uuid))
-             order by full_name, id
+             ) q
+             where ($12::text is null or q.verdict = $12)
+               and ($7::text is null or (q.full_name, q.id) > ($7, $8::uuid))
+             order by q.full_name, q.id
              limit $9",
             head_read_at!(""),
             selector_condition(3)
@@ -138,13 +181,17 @@ impl Store {
         .bind(after_name)
         .bind(after_id)
         .bind(limit + 1)
+        .bind(rule.as_ref().map(|r| r.id.uuid()))
+        .bind(rule.as_ref().map(|r| r.version.uuid()))
+        .bind(f.verdict.map(CheckVerdict::as_str))
         .fetch_all(&self.pool)
         .await?;
         let more = rows.len() as i64 > limit;
+        let name = rule.as_ref().map(|r| r.name.as_str());
         let items: Vec<Repository> = rows
             .into_iter()
             .take(limit as usize)
-            .map(RepoRow::into_api)
+            .map(|r| r.into_api(name))
             .collect::<Result<_>>()?;
         let next_cursor = match (more, items.last()) {
             (true, Some(last)) => Some(encode_cursor(&last.full_name, last.id.uuid())),
@@ -200,7 +247,18 @@ impl Store {
 }
 
 impl RepoRow {
-    fn into_api(self) -> Result<Repository> {
+    fn into_api(self, rule: Option<&str>) -> Result<Repository> {
+        let check = match (rule, &self.verdict) {
+            (Some(rule), Some(v)) => Some(RepoCheck {
+                rule: rule.to_string(),
+                verdict: CheckVerdict::parse(v).map_err(StoreError::Invalid)?,
+                reason: self.check_reason.clone(),
+                path: self.check_path.clone(),
+                scan: self.check_scan.map(ScanId::from_uuid),
+                revision: self.check_revision.clone(),
+            }),
+            _ => None,
+        };
         Ok(Repository {
             id: RepositoryId::from_uuid(self.id),
             connection_id: ConnectionId::from_uuid(self.connection_id),
@@ -222,6 +280,7 @@ impl RepoRow {
             },
             first_seen_at: self.first_seen_at,
             last_seen_at: self.last_seen_at,
+            check,
         })
     }
 }

@@ -13,17 +13,18 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use repoplane_flow::{
     CHECK_PICKUP, CONTROL_QUEUE, CheckConnectionWorkflow, CheckInput, CheckOutcome, ReconcileInput,
-    ReconcileWorkflow, RefreshHeadsInput, RefreshHeadsWorkflow, SyncInput, SyncWorkflow,
-    workflow_id,
+    ReconcileWorkflow, RefreshHeadsInput, RefreshHeadsWorkflow, ScanInput, ScanWorkflow, SyncInput,
+    SyncWorkflow, workflow_id,
 };
 use repoplane_proto::api::{Connection, ConnectionCheck, RunStatus};
 use repoplane_proto::api::{
     ConnectionList, CreateConnection, ErrorBody, HeadRefresh, Reconcile, RepositoryList, Selector,
     Sync,
 };
-use repoplane_proto::id::{ConnectionId, HeadRefreshId, ReconcileId, SyncId};
+use repoplane_proto::id::{ConnectionId, HeadRefreshId, ReconcileId, ScanId, SyncId};
 use repoplane_proto::inventory::ConnectionSpec;
 use repoplane_proto::rule::{AppliedRules, ApplyRules, Rule, RuleList};
+use repoplane_proto::scan::{CheckVerdict, RequestScan, Scan};
 use repoplane_store::{RepoFilter, Store, StoreError};
 use serde::Deserialize;
 use temporalio_client::errors::WorkflowInteractionError;
@@ -70,6 +71,8 @@ pub fn router(state: AppState) -> Router {
         .route("/head-refreshes/{id}", get(get_head_refresh))
         .route("/connections/{key}/syncs", post(request_sync))
         .route("/syncs/{id}", get(get_sync))
+        .route("/connections/{key}/scans", post(request_scan))
+        .route("/scans/{id}", get(get_scan))
         .route("/repositories", get(list_repositories))
         .route("/rules", put(apply_rules).get(list_rules))
         .route("/rules/{key}", get(get_rule).delete(delete_rule));
@@ -382,6 +385,7 @@ enum Run {
     Reconcile(ReconcileId),
     Refresh(HeadRefreshId),
     Sync(SyncId),
+    Scan(ScanId),
 }
 
 impl Run {
@@ -390,6 +394,7 @@ impl Run {
             Run::Reconcile(id) => workflow_id(id),
             Run::Refresh(id) => workflow_id(id),
             Run::Sync(id) => workflow_id(id),
+            Run::Scan(id) => workflow_id(id),
         }
     }
 
@@ -398,6 +403,7 @@ impl Run {
             Run::Reconcile(id) => s.store.fail_reconcile(id, message).await,
             Run::Refresh(id) => s.store.fail_refresh(id, message).await,
             Run::Sync(id) => s.store.fail_sync(id, message).await,
+            Run::Scan(id) => s.store.fail_scan(id, message).await,
         }
     }
 }
@@ -765,6 +771,72 @@ async fn get_sync(
     }
 }
 
+/// `check`: evaluates rules (every rule, or those named) against the connection's
+/// repositories, each rule's targets frozen now. Never refused for a selector the connection
+/// cannot answer: that rule's coverage says so.
+async fn request_scan(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+    body: Option<Json<RequestScan>>,
+) -> ApiResult<impl IntoResponse> {
+    authorized(&s, &h)?;
+    let c = s.store.connection(&key).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let scan = s.store.request_scan(&c, &req).await?;
+    if scan.status == RunStatus::Queued {
+        let started = s
+            .temporal
+            .start_workflow(
+                ScanWorkflow::run,
+                ScanInput {
+                    scan: scan.id,
+                    connection: spec(&c),
+                },
+                start_options(&scan.id),
+            )
+            .await;
+        if let Err(e) = started {
+            return Err(not_started(&s, Run::Scan(scan.id), e.to_string()).await);
+        }
+    }
+    Ok((StatusCode::CREATED, Json(scan)))
+}
+
+async fn get_scan(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<WaitQuery>,
+) -> ApiResult<Json<Scan>> {
+    authorized(&s, &h)?;
+    let id: ScanId = id
+        .parse()
+        .map_err(|e: repoplane_proto::id::IdError| ApiError::bad(e.to_string()))?;
+    let wait = match q.wait.as_deref() {
+        Some(w) => parse_wait(w)?.min(MAX_RECONCILE_WAIT),
+        None => Duration::ZERO,
+    };
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut checked: Option<tokio::time::Instant> = None;
+    loop {
+        let r = s.store.scan(id).await?;
+        if r.status.is_terminal() {
+            return Ok(Json(r));
+        }
+        if checked.is_none_or(|t| t.elapsed() >= CHECK) {
+            checked = Some(tokio::time::Instant::now());
+            if settle(&s, Run::Scan(id), r.requested_at).await {
+                continue;
+            }
+        }
+        if tokio::time::Instant::now() + POLL > deadline {
+            return Ok(Json(r));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 /// `GET /v1/repositories`'s query. `topic` may be repeated (any of them), which serde's query
 /// extractor cannot read into a list, so the pairs are read by hand, and a key nobody knows is
 /// refused rather than ignored: a typo would otherwise list everything.
@@ -775,6 +847,8 @@ struct RepoQuery {
     include_inaccessible: bool,
     cursor: Option<String>,
     limit: Option<i64>,
+    rule: Option<String>,
+    verdict: Option<CheckVerdict>,
 }
 
 impl RepoQuery {
@@ -793,9 +867,16 @@ impl RepoQuery {
                     q.include_inaccessible = value.parse().map_err(|_| bad("true or false"))?
                 }
                 "cursor" => q.cursor = Some(value),
+                "rule" => q.rule = Some(value),
+                "verdict" => q.verdict = Some(CheckVerdict::parse(&value).map_err(ApiError::bad)?),
                 "limit" => q.limit = Some(value.parse().map_err(|_| bad("a number"))?),
                 _ => return Err(ApiError::bad(format!("unknown query parameter {key:?}"))),
             }
+        }
+        if q.verdict.is_some() && q.rule.is_none() {
+            return Err(ApiError::bad(
+                "verdict= needs rule=: a verdict is on one rule",
+            ));
         }
         Ok(q)
     }
@@ -829,6 +910,8 @@ async fn list_repositories(
             include_inaccessible: q.include_inaccessible,
             cursor: q.cursor,
             limit: q.limit.unwrap_or(500),
+            rule: q.rule,
+            verdict: q.verdict,
         })
         .await?;
     Ok(Json(RepositoryList {

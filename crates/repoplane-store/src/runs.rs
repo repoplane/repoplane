@@ -27,13 +27,60 @@ struct Existing {
 }
 
 #[derive(sqlx::FromRow)]
-struct Target {
-    id: Uuid,
-    external_id: String,
+pub(crate) struct Target {
+    pub(crate) id: Uuid,
+    pub(crate) external_id: String,
     default_branch: Option<String>,
     head_sha: Option<String>,
     head_observed_at: Option<DateTime<Utc>>,
     head_read_at: Option<DateTime<Utc>>,
+}
+
+impl Target {
+    /// Whether a HEAD read replaces the one recorded: whoever read it (a refresh, a scan), it
+    /// must be read from the branch that is still the default (else it describes the old one)
+    /// and not before the HEAD already recorded (a slow reader, or another over the same
+    /// repositories). A refusal records nothing.
+    pub(crate) fn takes(&self, h: &ObservedHead) -> bool {
+        h.unread.is_none()
+            && self.default_branch == h.branch
+            && h.read_at
+                .zip(self.head_read_at)
+                .is_none_or(|(read, kept)| read >= kept)
+    }
+}
+
+/// Repositories' recorded HEADs, locked until the transaction ends, in one order so that two
+/// readers recording the same repositories cannot deadlock.
+pub(crate) const LOCK_HEADS: &str = "select r.id, r.external_id, r.default_branch, r.head_sha,
+        r.head_observed_at, r.head_read_at
+     from repositories r where r.id = any($1) and r.status = 'active'
+     order by r.id for update";
+
+/// Records a HEAD read that [`Target::takes`].
+pub(crate) async fn write_head(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    h: &ObservedHead,
+) -> Result<()> {
+    if let Some(sha) = &h.head
+        && !is_commit_id(sha)
+    {
+        return Err(StoreError::Invalid(format!(
+            "{}: head {sha:?} is not a lowercase hex commit id",
+            h.external_id
+        )));
+    }
+    sqlx::query(
+        "update repositories set head_sha = $2, head_observed_at = now(), head_read_at = $3
+         where id = $1",
+    )
+    .bind(id)
+    .bind(&h.head)
+    .bind(h.read_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
@@ -340,7 +387,7 @@ impl Store {
                     r.head_read_at
              from head_refreshes h join repositories r on r.id = any(h.targets)
              where h.id = $1 and r.status = 'active' and r.external_id = any($2)
-             for update of r",
+             order by r.id for update of r",
         )
         .bind(refresh_id)
         .bind(&ids)
@@ -373,14 +420,8 @@ impl Store {
                 .rows_affected() as i64;
                 continue;
             }
-            if t.default_branch != h.branch {
-                continue; // read from a branch that is no longer the default
-            }
-            if h.read_at
-                .zip(t.head_read_at)
-                .is_some_and(|(read, kept)| read < kept)
-            {
-                continue; // read before the HEAD already recorded: not newer, not counted
+            if !t.takes(h) {
+                continue;
             }
             let first_this_refresh = t.head_observed_at.is_none_or(|at| at < started_at);
             if first_this_refresh {
@@ -389,15 +430,7 @@ impl Store {
                     changed += 1;
                 }
             }
-            sqlx::query(
-                "update repositories set head_sha = $2, head_observed_at = now(), head_read_at = $3
-                 where id = $1",
-            )
-            .bind(t.id)
-            .bind(&h.head)
-            .bind(h.read_at)
-            .execute(&mut *tx)
-            .await?;
+            write_head(&mut tx, t.id, h).await?;
         }
         sqlx::query(
             "update head_refreshes set observed = observed + $2, changed = changed + $3,
@@ -417,15 +450,14 @@ impl Store {
     /// Closes the refresh as succeeded, unless the forge refused the token some targets and
     /// gave it the HEAD of none: a token every repository refuses (a missing scope) is the
     /// token's problem, not a repository's, and fails the refresh, saying so. An empty
-    /// repository is answered without asking the forge, so it does not count as read. A
+    /// repository is asked as any other, so its answer, no HEAD, counts as read. A
     /// repository the forge refuses whatever the token (`unavailable`, such as a disabled one)
     /// says nothing about the token: it leaves the refresh partial, never failed.
     pub async fn finish_refresh(&self, refresh: HeadRefreshId) -> Result<()> {
         let refused: Option<(i64, i64, i64, Option<String>)> = sqlx::query_as(
             "select u.refused, h.targeted,
                     (select count(*) from repositories r
-                     where r.id = any(h.targets) and r.head_sha is not null
-                       and r.head_observed_at >= h.started_at),
+                     where r.id = any(h.targets) and r.head_observed_at >= h.started_at),
                     u.example
              from head_refreshes h
              cross join lateral (

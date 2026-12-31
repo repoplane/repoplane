@@ -18,6 +18,7 @@ use repoplane_proto::api::{
     Connection, HeadRefresh, Reconcile, Repository, RunStatus, Sync, Unselected,
 };
 use repoplane_proto::id::{ConnectionId, HeadRefreshId};
+use repoplane_proto::scan::{Finding, Outcome, Scan, ScanRule, reason};
 use serde::Serialize;
 
 /// What `-o json` prints for `repo list` and `sync`.
@@ -139,6 +140,58 @@ impl Coverage {
     }
 }
 
+/// A rule's row in `check`'s report: one per rule and connection, from that connection's scan.
+/// A connection whose scan was not started has one row, with no rule. A count not known (the
+/// scan has not finished) is `null`.
+#[derive(Debug, Serialize)]
+pub struct RuleCoverage {
+    pub rule: Option<String>,
+    pub connection: String,
+    pub forge: ForgeKind,
+    pub status: Status,
+    pub submitted: Option<bool>,
+    pub run: Option<String>,
+    /// What the rule's selector chose, and what it could not decide: frozen when the scan was
+    /// requested.
+    pub selected: Option<i64>,
+    pub unselected: Option<i64>,
+    pub pass: Option<i64>,
+    pub fail: Option<i64>,
+    pub error: Option<i64>,
+    pub incomplete: Option<i64>,
+    pub evaluated: Option<i64>,
+    pub cached: Option<i64>,
+    pub reason: Option<String>,
+}
+
+impl RuleCoverage {
+    fn blank(c: &Who) -> RuleCoverage {
+        RuleCoverage {
+            rule: None,
+            connection: c.name.clone(),
+            forge: c.forge,
+            status: Status::Complete,
+            submitted: Some(true),
+            run: None,
+            selected: None,
+            unselected: None,
+            pass: None,
+            fail: None,
+            error: None,
+            incomplete: None,
+            evaluated: None,
+            cached: None,
+            reason: None,
+        }
+    }
+}
+
+impl HasStatus for RuleCoverage {
+    fn status(&self) -> Status {
+        self.status
+    }
+}
+
 pub trait HasStatus {
     fn status(&self) -> Status;
 }
@@ -166,6 +219,8 @@ pub enum Exit {
     Unfinished,
     /// 1: under --require-complete, coverage short of complete.
     Incomplete,
+    /// 4: under --fail-on-violation, a rule failed on a repository.
+    Violation,
 }
 
 impl Exit {
@@ -174,6 +229,7 @@ impl Exit {
             Exit::Ok => 0,
             Exit::Failed | Exit::Incomplete => 1,
             Exit::Unfinished => 3,
+            Exit::Violation => 4,
         }
     }
 }
@@ -395,6 +451,34 @@ fn ran<R: Covered>(r: &R, c: &Who, waited: bool, row: &mut Coverage, warnings: &
     }
 }
 
+/// A connection whose run was not started, or may have been: its status, whether the API
+/// took it, and why, with the warning that says so. `None` for a run that was.
+fn unstarted<R: Covered>(
+    c: &Who,
+    a: &Asked<R>,
+    warnings: &mut Vec<String>,
+) -> Option<(Status, Option<bool>, String)> {
+    match a {
+        Asked::Refused(e) => {
+            warnings.push(format!("no {} for {}: {e}", R::KIND, c.name));
+            Some((Status::Failed, Some(false), e.clone()))
+        }
+        Asked::NotSent(why) => {
+            warnings.push(format!("no {} for {}: {why}", R::KIND, c.name));
+            Some((Status::Unavailable, Some(false), why.clone()))
+        }
+        Asked::Uncertain(u) => {
+            warnings.push(uncertain(c, R::KIND, u));
+            Some((
+                Status::Unavailable,
+                u.accepted.then_some(true),
+                u.reason.clone(),
+            ))
+        }
+        Asked::Run(..) | Asked::Unavailable(..) => None,
+    }
+}
+
 /// What a command covered with runs of one kind: a row per connection asked, an item per run
 /// started, in the order asked.
 pub fn report<R: Covered, W: Into<Who>>(asked: Vec<(W, Asked<R>)>) -> Report<R, Coverage> {
@@ -402,25 +486,15 @@ pub fn report<R: Covered, W: Into<Who>>(asked: Vec<(W, Asked<R>)>) -> Report<R, 
     for (c, a) in asked {
         let c: Who = c.into();
         let mut row = Coverage::blank(&c);
+        if let Some((status, submitted, why)) = unstarted(&c, &a, &mut warnings) {
+            row.status = status;
+            row.submitted = submitted;
+            row.reason = Some(why);
+            rows.push(row);
+            continue;
+        }
         match a {
-            Asked::Refused(e) => {
-                warnings.push(format!("no {} for {}: {e}", R::KIND, c.name));
-                row.status = Status::Failed;
-                row.submitted = Some(false);
-                row.reason = Some(e);
-            }
-            Asked::NotSent(why) => {
-                warnings.push(format!("no {} for {}: {why}", R::KIND, c.name));
-                row.status = Status::Unavailable;
-                row.submitted = Some(false);
-                row.reason = Some(why);
-            }
-            Asked::Uncertain(u) => {
-                warnings.push(uncertain(&c, R::KIND, &u));
-                row.status = Status::Unavailable;
-                row.submitted = u.accepted.then_some(true);
-                row.reason = Some(u.reason);
-            }
+            Asked::Refused(_) | Asked::NotSent(_) | Asked::Uncertain(_) => unreachable!(),
             Asked::Unavailable(r, e, resume) => {
                 warnings.push(format!(
                     "{}: could not read the status of {}: {e}; `{resume}` picks it up",
@@ -589,8 +663,307 @@ impl Covered for Sync {
     }
 }
 
+impl From<&Scan> for Who {
+    fn from(s: &Scan) -> Who {
+        Who {
+            name: s.connection_name.clone(),
+            forge: s.forge,
+        }
+    }
+}
+
+/// A scan is waited for as any run is; its coverage is per rule, in [`checks`].
+impl Covered for Scan {
+    const KIND: &'static str = "scan";
+    fn id(&self) -> String {
+        self.id.to_string()
+    }
+    fn status(&self) -> RunStatus {
+        self.status
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    fn succeeded(&self, _: &Who, _: bool, _: &mut Coverage, _: &mut Vec<String>) {}
+}
+
+/// A reason code, or the forge's reason, in words.
+pub fn reason_words(f: &Finding) -> String {
+    let path = f.path.as_deref();
+    match (f.reason.as_deref(), path) {
+        (Some(reason::NOT_FOUND), _) => "not found".into(),
+        (Some(reason::FOUND), Some(p)) => format!("{p} is there"),
+        (Some(reason::FOUND), None) => "found".into(),
+        (Some(reason::FETCH_TIMEOUT), _) => "the fetch timed out; the next scan tries again".into(),
+        (Some(reason::EVALUATOR_UNSUPPORTED), _) => {
+            "this worker does not implement the rule's evaluator version".into()
+        }
+        (Some(other), _) => other.into(),
+        (None, _) => f.outcome.as_str().replace('_', " "),
+    }
+}
+
+fn verb(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Fail => "fails on",
+        Outcome::Error => "could not be checked on",
+        _ => "did not check",
+    }
+}
+
+/// One rule of a finished scan: complete when every selected target has a pass or a fail and
+/// the selector decided every repository, from a known inventory.
+fn rule_row(c: &Who, s: &Scan, r: &ScanRule, row: &mut RuleCoverage, warnings: &mut Vec<String>) {
+    row.pass = Some(r.pass);
+    row.fail = Some(r.fail);
+    row.error = Some(r.error);
+    row.incomplete = Some(r.incomplete);
+    row.evaluated = Some(r.evaluated);
+    row.cached = Some(r.cached);
+    for f in &r.findings {
+        warnings.push(format!(
+            "{}: {} {} {}: {}",
+            c.name,
+            r.rule,
+            verb(f.outcome),
+            f.full_name,
+            reason_words(f)
+        ));
+    }
+    let more = r.fail + r.error + r.incomplete - r.findings.len() as i64;
+    if more > 0 {
+        warnings.push(format!("{}: {} … and {more} more", c.name, r.rule));
+    }
+    if r.error > 0 || r.incomplete > 0 {
+        row.status = Status::Partial;
+        row.reason = Some(format!(
+            "{} of {} not checked",
+            r.error + r.incomplete,
+            r.selected
+        ));
+    }
+    if r.unselected > 0 {
+        let why = r
+            .unselected_reason
+            .clone()
+            .unwrap_or_else(|| "the selector could not decide them".into());
+        warnings.push(format!(
+            "{}: {}: {} repositories not checked: {why}",
+            c.name, r.rule, r.unselected
+        ));
+        row.status = Status::Partial;
+        row.reason.get_or_insert(why);
+    }
+    if !s.inventory_known {
+        row.status = Status::Unknown;
+        row.reason = Some("never reconciled when the scan was requested".into());
+    }
+}
+
+/// What `check` covered: a row per rule and connection, from that connection's scan; an item
+/// per scan started, in the order asked.
+pub fn checks(asked: Vec<(Who, Asked<Scan>)>) -> Report<Scan, RuleCoverage> {
+    let (mut items, mut rows, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    for (c, a) in asked {
+        if let Some((status, submitted, why)) = unstarted(&c, &a, &mut warnings) {
+            let mut row = RuleCoverage::blank(&c);
+            row.status = status;
+            row.submitted = submitted;
+            row.reason = Some(why);
+            rows.push(row);
+            continue;
+        }
+        let (s, waited, lost) = match a {
+            Asked::Run(s, waited) => (s, waited, None),
+            Asked::Unavailable(s, e, resume) => (s, true, Some((e, resume))),
+            _ => unreachable!(),
+        };
+        if let Some((e, resume)) = &lost {
+            warnings.push(format!(
+                "{}: could not read the status of {}: {e}; `{resume}` picks it up",
+                c.name, s.id
+            ));
+        }
+        match s.status {
+            RunStatus::Failed => warnings.push(format!(
+                "{} failed: {}",
+                s.id,
+                s.error.as_deref().unwrap_or("failed")
+            )),
+            RunStatus::Queued | RunStatus::Running if waited && lost.is_none() => {
+                warnings.push(format!("{} not finished", s.id))
+            }
+            _ => {}
+        }
+        if !s.inventory_known {
+            warnings.push(format!(
+                "{}: {} chose from no inventory: never reconciled when the scan was requested",
+                c.name, s.id
+            ));
+        }
+        for r in &s.rules {
+            let mut row = RuleCoverage::blank(&c);
+            row.rule = Some(r.rule.clone());
+            row.run = Some(s.id.to_string());
+            row.selected = Some(r.selected);
+            row.unselected = Some(r.unselected);
+            match (&lost, s.status) {
+                (Some((e, _)), _) => {
+                    row.status = Status::Unavailable;
+                    row.reason = Some(e.clone());
+                }
+                (None, RunStatus::Succeeded) => rule_row(&c, &s, r, &mut row, &mut warnings),
+                (None, RunStatus::Failed) => {
+                    row.status = Status::Failed;
+                    row.reason = s.error.clone();
+                }
+                (None, st) => {
+                    row.status = Status::Pending;
+                    row.reason = Some(format!("{} {}", s.id, st.as_str()));
+                }
+            }
+            rows.push(row);
+        }
+        items.push(*s);
+    }
+    Report::new(items, rows, warnings)
+}
+
+impl Report<Scan, RuleCoverage> {
+    /// As every report exits, then, under --fail-on-violation, 4 when a rule failed on a
+    /// repository: decided once the scans have finished, never instead of a failure.
+    pub fn exit_check(
+        &self,
+        waited: bool,
+        require_complete: bool,
+        fail_on_violation: bool,
+    ) -> Exit {
+        match self.exit(waited, require_complete) {
+            Exit::Ok
+                if fail_on_violation
+                    && self
+                        .summary
+                        .connections
+                        .iter()
+                        .any(|r| r.fail.unwrap_or(0) > 0) =>
+            {
+                Exit::Violation
+            }
+            e => e,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    fn scan_of(status: RunStatus, rules: Vec<ScanRule>) -> Scan {
+        Scan {
+            id: repoplane_proto::id::ScanId::new(),
+            connection_id: ConnectionId::new(),
+            connection_name: "lab".into(),
+            forge: ForgeKind::Github,
+            status,
+            force: false,
+            inventory_known: true,
+            rules,
+            error: None,
+            requested_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn scan_rule(name: &str, pass: i64, fail: i64, incomplete: i64, unselected: i64) -> ScanRule {
+        ScanRule {
+            rule: name.into(),
+            rule_id: repoplane_proto::id::RuleId::new(),
+            version: repoplane_proto::id::RuleVersionId::new(),
+            selected: pass + fail + incomplete,
+            unselected,
+            unselected_reason: (unselected > 0)
+                .then(|| "azuredevops has no repository topics".into()),
+            pass,
+            fail,
+            error: 0,
+            incomplete,
+            evaluated: pass + fail,
+            cached: 0,
+            findings: (0..fail)
+                .map(|k| Finding {
+                    full_name: format!("acme/r{k}"),
+                    outcome: Outcome::Fail,
+                    reason: Some(reason::FOUND.into()),
+                    path: Some(".env".into()),
+                })
+                .collect(),
+        }
+    }
+
+    fn checked(s: Scan, waited: bool) -> Report<Scan, RuleCoverage> {
+        let who = Who::from(&s);
+        checks(vec![(who, Asked::Run(Box::new(s), waited))])
+    }
+
+    /// A row per rule: complete when everything selected passed or failed and nothing was left
+    /// undecided; a failure is named, and is a violation only under --fail-on-violation, once
+    /// the scan has finished.
+    #[test]
+    fn a_scan_is_covered_rule_by_rule() {
+        let s = scan_of(
+            RunStatus::Succeeded,
+            vec![
+                scan_rule("no-env", 3, 1, 0, 0),
+                scan_rule("readme", 4, 0, 1, 0),
+                scan_rule("owners", 4, 0, 0, 2),
+            ],
+        );
+        let r = checked(s, true);
+        let status: Vec<_> = r.summary.connections.iter().map(|c| c.status).collect();
+        assert_eq!(status, [Status::Complete, Status::Partial, Status::Partial]);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w == "lab: no-env fails on acme/r0: .env is there"),
+            "{:?}",
+            r.warnings
+        );
+        assert!(r.warnings.iter().any(|w| w.contains("readme … and 1 more")));
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("owners: 2 repositories not checked"))
+        );
+        assert_eq!(r.exit_check(true, false, false), Exit::Ok);
+        assert_eq!(r.exit_check(true, true, true), Exit::Incomplete);
+        assert_eq!(r.exit_check(true, false, true), Exit::Violation);
+
+        let clean = checked(
+            scan_of(RunStatus::Succeeded, vec![scan_rule("a", 2, 0, 0, 0)]),
+            true,
+        );
+        assert_eq!(clean.exit_check(true, true, true), Exit::Ok);
+
+        // Still running: counts unknown, no violation yet, and a wait that ran out is 3.
+        let mut going = scan_rule("no-env", 3, 1, 0, 0);
+        going.findings.clear();
+        let r = checked(scan_of(RunStatus::Running, vec![going]), true);
+        assert_eq!(r.summary.connections[0].status, Status::Pending);
+        assert_eq!(r.summary.connections[0].fail, None);
+        assert_eq!(r.exit_check(true, false, true), Exit::Unfinished);
+    }
+
+    /// A connection whose scan was refused has one row, with no rule, and fails the command.
+    #[test]
+    fn a_scan_not_started_is_a_row_without_a_rule() {
+        let c = Who {
+            name: "lab".into(),
+            forge: ForgeKind::Github,
+        };
+        let r = checks(vec![(c, Asked::Refused("no rules to check".into()))]);
+        assert_eq!(r.summary.connections[0].rule, None);
+        assert_eq!(r.exit_check(true, false, true), Exit::Failed);
+    }
     use super::*;
     use chrono::Utc;
     use repoplane_proto::api::{AuthMode, RepositoryStatus};
@@ -633,6 +1006,7 @@ mod tests {
             status: RepositoryStatus::Active,
             first_seen_at: Utc::now(),
             last_seen_at: Utc::now(),
+            check: None,
         }
     }
 
