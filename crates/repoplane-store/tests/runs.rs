@@ -47,6 +47,7 @@ async fn runs() {
     a_refresh_remembers_whether_the_inventory_was_known(&store).await;
     rules_apply_by_name_and_version_what_changes(&store).await;
     a_rule_batch_is_all_or_nothing(&store).await;
+    concurrent_applies_each_report_what_they_wrote(&store).await;
     a_scan_evaluates_once_per_revision(&store).await;
     a_verdict_is_on_the_newest_head(&store).await;
 }
@@ -1401,6 +1402,47 @@ fn counts(s: &Scan, rule: &str) -> (i64, i64, i64, i64, i64, i64, i64) {
         r.evaluated,
         r.cached,
     )
+}
+
+/// Applies of one rule at once, with deletes between them: each answer is the version that
+/// apply wrote, with its own check, never one a later apply wrote.
+async fn concurrent_applies_each_report_what_they_wrote(store: &Store) {
+    let tasks: Vec<_> = (0..64)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                if i % 4 == 3 {
+                    // NotFound when no apply has created it yet, or it is deleted already.
+                    let _ = store.delete_rule("race").await;
+                    return None;
+                }
+                let path = format!("file{i}");
+                let a = store
+                    .apply_rules(&ApplyRules {
+                        rules: vec![rule(&format!(
+                            r#"{{"name": "race", "check": {{"file": "exists", "path": "{path}"}}}}"#
+                        ))],
+                        prune: false,
+                    })
+                    .await
+                    .unwrap();
+                Some((path, a.items.into_iter().next().unwrap()))
+            })
+        })
+        .collect();
+    let mut versions = std::collections::HashSet::new();
+    for t in tasks {
+        if let Some((path, applied)) = t.await.unwrap() {
+            assert_ne!(applied.change, Change::Deleted);
+            assert_eq!(applied.rule.check.path, [path]);
+            assert!(
+                versions.insert(applied.rule.version),
+                "a version reported twice"
+            );
+        }
+    }
+    assert_eq!(versions.len(), 48);
+    let _ = store.delete_rule("race").await;
 }
 
 async fn verdicts(store: &Store, c: &Connection, rule: &str) -> Vec<(String, CheckVerdict)> {

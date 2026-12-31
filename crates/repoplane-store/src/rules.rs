@@ -87,11 +87,7 @@ impl Store {
             )));
         }
         let mut tx = self.pool.begin().await?;
-        // One apply at a time per organisation: two would each see the other's rules missing.
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended('rules:' || $1::text, 0))")
-            .bind(self.org.uuid())
-            .execute(&mut *tx)
-            .await?;
+        lock_rules(&mut tx, self.org.uuid()).await?;
         let current: HashMap<String, Current> = sqlx::query_as::<_, Current>(
             "select r.id, r.name, v.description, v.selector, v.check_spec, v.evaluator_version
              from rules r join rule_versions v on v.id = r.current_version
@@ -153,14 +149,26 @@ impl Store {
                 changes.push((c.id, Change::Deleted));
             }
         }
-        tx.commit().await?;
-        let mut items = Vec::with_capacity(changes.len());
-        for (id, change) in changes {
-            items.push(Applied {
-                change,
-                rule: self.rule_by_id(id).await?,
-            });
+        // What this apply wrote, read before the lock is released: a later apply's version is
+        // never reported as this one's.
+        let ids: Vec<Uuid> = changes.iter().map(|(id, _)| *id).collect();
+        let mut rules: HashMap<Uuid, Rule> = HashMap::new();
+        for row in sqlx::query_as::<_, RuleRow>(&format!("{RULE_SELECT} and r.id = any($2)"))
+            .bind(self.org.uuid())
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?
+        {
+            rules.insert(row.id, row.into_api()?);
         }
+        tx.commit().await?;
+        let items = changes
+            .into_iter()
+            .map(|(id, change)| Applied {
+                change,
+                rule: rules.remove(&id).expect("a rule this apply wrote"),
+            })
+            .collect();
         Ok(AppliedRules { items })
     }
 
@@ -179,53 +187,52 @@ impl Store {
 
     /// A rule not deleted, by name or id.
     pub async fn rule(&self, key: &str) -> Result<Rule> {
-        let row: Option<RuleRow> = match key.parse::<RuleId>() {
-            Ok(id) => {
-                sqlx::query_as(&format!(
-                    "{RULE_SELECT} and r.deleted_at is null and r.id = $2"
-                ))
-                .bind(self.org.uuid())
-                .bind(id.uuid())
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            Err(_) => {
-                sqlx::query_as(&format!(
-                    "{RULE_SELECT} and r.deleted_at is null and r.name = $2"
-                ))
-                .bind(self.org.uuid())
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
-        row.ok_or_else(|| StoreError::NotFound(format!("rule {key:?}")))?
-            .into_api()
+        rule_in(&self.pool, self.org.uuid(), key).await
     }
 
-    /// Deletes a rule, by name or id. Its versions stay, for the scans that used them.
+    /// Deletes a rule, by name or id, one at a time with applies. Its versions stay, for the
+    /// scans that used them.
     pub async fn delete_rule(&self, key: &str) -> Result<Applied> {
-        let rule = self.rule(key).await?;
-        sqlx::query("update rules set deleted_at = now() where id = $1 and deleted_at is null")
+        let mut tx = self.pool.begin().await?;
+        lock_rules(&mut tx, self.org.uuid()).await?;
+        let rule = rule_in(&mut *tx, self.org.uuid(), key).await?;
+        sqlx::query("update rules set deleted_at = now() where id = $1")
             .bind(rule.id.uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(Applied {
             change: Change::Deleted,
             rule,
         })
     }
+}
 
-    /// A rule, deleted or not: what applying reports.
-    async fn rule_by_id(&self, id: Uuid) -> Result<Rule> {
-        sqlx::query_as::<_, RuleRow>(&format!("{RULE_SELECT} and r.id = $2"))
-            .bind(self.org.uuid())
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("rule {}", RuleId::from_uuid(id))))?
-            .into_api()
-    }
+/// A rule not deleted, by name or id.
+async fn rule_in<'e>(db: impl sqlx::PgExecutor<'e>, org: Uuid, key: &str) -> Result<Rule> {
+    // An id when the key reads as one, otherwise a name.
+    let id = key.parse::<RuleId>().ok().map(|id| id.uuid());
+    sqlx::query_as::<_, RuleRow>(&format!(
+        "{RULE_SELECT} and r.deleted_at is null
+           and (r.id = $2 or ($2::uuid is null and r.name = $3))"
+    ))
+    .bind(org)
+    .bind(id)
+    .bind(key)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("rule {key:?}")))?
+    .into_api()
+}
+
+/// One apply or delete at a time per organisation: two applies would each see the other's
+/// rules missing, and a delete between an apply's writes and its answer would change it.
+async fn lock_rules(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('rules:' || $1::text, 0))")
+        .bind(org)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Records a new version of `rule` and makes it current. The digest is computed by the
