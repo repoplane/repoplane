@@ -140,7 +140,10 @@ impl Verdict {
 /// `absent` does not; the evidence is the first such path.
 pub fn evaluate(check: &Check, files: &[String]) -> Verdict {
     let hit = match &check.glob {
-        Some(g) => files.iter().find(|f| glob_match(g, f)).cloned(),
+        Some(g) => {
+            let glob = Glob::new(g);
+            files.iter().find(|f| glob.matches(f)).cloned()
+        }
         None => check.path.iter().find(|p| files.contains(p)).cloned(),
     };
     let (outcome, reason) = match (check.file, &hit) {
@@ -156,35 +159,59 @@ pub fn evaluate(check: &Check, files: &[String]) -> Verdict {
     .bounded()
 }
 
-/// Whether `path` matches `pattern`, segment by segment: `**` is any number of directories,
-/// none included; in a segment, `*` is any run of characters and `?` one; everything else is
-/// itself. So `**/.env` matches `.env` and `a/b/.env`, and `*.pem` only at the root.
-pub fn glob_match(pattern: &str, path: &str) -> bool {
-    let p: Vec<&str> = pattern.split('/').collect();
-    let s: Vec<&str> = path.split('/').collect();
-    segments(&p, &s)
-}
+/// A glob, read once and matched against many paths, segment by segment: `**` is any number of
+/// directories, none included; in a segment, `*` is any run of characters and `?` one;
+/// everything else is itself. So `**/.env` matches `.env` and `a/b/.env`, and `*.pem` only at
+/// the root. A character is a Unicode scalar value, compared as it is (no case folding, no
+/// normalisation). Matching takes at most the pattern's length times the path's, whatever the
+/// wildcards: no pattern backtracks exponentially.
+pub struct Glob(Vec<Vec<char>>);
 
-fn segments(p: &[&str], s: &[&str]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        Some((&"**", rest)) => (0..=s.len()).any(|k| segments(rest, &s[k..])),
-        Some((first, rest)) => match s.split_first() {
-            Some((seg, srest)) => {
-                segment(first.as_bytes(), seg.as_bytes()) && segments(rest, srest)
-            }
-            None => false,
-        },
+impl Glob {
+    pub fn new(pattern: &str) -> Self {
+        Glob(pattern.split('/').map(|s| s.chars().collect()).collect())
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        let path: Vec<Vec<char>> = path.split('/').map(|s| s.chars().collect()).collect();
+        wildcard(
+            &self.0,
+            &path,
+            |p| p.as_slice() == ['*', '*'],
+            |p, s| wildcard(p, s, |c| *c == '*', |c, s| *c == '?' || c == s),
+        )
     }
 }
 
-fn segment(p: &[u8], s: &[u8]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        Some((b'*', rest)) => (0..=s.len()).any(|k| segment(rest, &s[k..])),
-        Some((b'?', rest)) => !s.is_empty() && segment(rest, &s[1..]),
-        Some((c, rest)) => s.first() == Some(c) && segment(rest, &s[1..]),
+/// Whether `s` matches `p`, where a star in `p` is any run of items of `s` and every other item
+/// must `fit` one of `s`. Greedy, going back only to the latest star: a later star covers
+/// whatever an earlier one could, so trying again from the latest is enough, and each item of
+/// `s` is tried against each of `p` at most once per star.
+fn wildcard<P, S>(
+    p: &[P],
+    s: &[S],
+    star: impl Fn(&P) -> bool,
+    fit: impl Fn(&P, &S) -> bool,
+) -> bool {
+    let (mut i, mut j) = (0, 0);
+    let mut back: Option<(usize, usize)> = None; // after the latest star, and where it stopped
+    while j < s.len() {
+        if i < p.len() && star(&p[i]) {
+            i += 1;
+            back = Some((i, j));
+        } else if i < p.len() && fit(&p[i], &s[j]) {
+            i += 1;
+            j += 1;
+        } else if let Some((after, from)) = back {
+            // The star takes one more item, and the rest is tried again.
+            i = after;
+            j = from + 1;
+            back = Some((after, from + 1));
+        } else {
+            return false;
+        }
     }
+    p[i..].iter().all(star)
 }
 
 /// `GET /v1/scans/{id}`: a scan of one connection, with what it found per rule.
@@ -397,6 +424,10 @@ mod tests {
         paths.iter().map(|p| p.to_string()).collect()
     }
 
+    fn glob_match(pattern: &str, path: &str) -> bool {
+        Glob::new(pattern).matches(path)
+    }
+
     #[test]
     fn globs_match_by_segment() {
         assert!(glob_match("**/.env", ".env"));
@@ -405,11 +436,55 @@ mod tests {
         assert!(glob_match("*.pem", "key.pem"));
         assert!(!glob_match("*.pem", "certs/key.pem"));
         assert!(glob_match("certs/**", "certs/a/b.pem"));
+        assert!(
+            glob_match("certs/**", "certs"),
+            "`**` may be no segment at all"
+        );
         assert!(glob_match("src/*/mod.rs", "src/a/mod.rs"));
         assert!(!glob_match("src/*/mod.rs", "src/a/b/mod.rs"));
         assert!(glob_match("file?.txt", "file1.txt"));
         assert!(!glob_match("file?.txt", "file10.txt"));
         assert!(glob_match("**", "anything/at/all"));
+        // Nested and repeated `**`, and stars in a segment.
+        assert!(glob_match("**/test/**/*.rs", "test/a.rs"));
+        assert!(glob_match("**/test/**/*.rs", "a/test/b/c/d.rs"));
+        assert!(!glob_match("**/test/**/*.rs", "a/tests/b.rs"));
+        assert!(glob_match("**/**/x", "x"));
+        assert!(glob_match("a/**/b/**/c", "a/b/b/c/c"));
+        assert!(glob_match("*a*b*", "xaybz"));
+        assert!(!glob_match("*a*b*", "xbya"));
+        assert!(
+            glob_match("a**b", "axyb"),
+            "`**` within a segment is two stars"
+        );
+        assert!(!glob_match("a**b", "ax/yb"));
+        assert!(glob_match("*", "*") && glob_match("?", "*") && !glob_match("a", "*"));
+    }
+
+    /// A character is a Unicode scalar value: `?` takes one, whatever its bytes.
+    #[test]
+    fn globs_match_characters() {
+        assert!(glob_match("file?.txt", "fileé.txt"));
+        assert!(glob_match("??", "日本"));
+        assert!(!glob_match("?", "日本"));
+        assert!(glob_match("**/*.md", "docs/读我.md"));
+        assert!(glob_match("caf?", "café") && !glob_match("CAFÉ", "café"));
+    }
+
+    /// Long names and wildcard-heavy patterns end in time proportional to their lengths, not
+    /// to the ways the stars could split them.
+    #[test]
+    fn globs_do_not_backtrack_exponentially() {
+        let long = "a".repeat(10_000);
+        let stars = "*a".repeat(500) + "b";
+        let start = std::time::Instant::now();
+        assert!(!glob_match(&stars, &long));
+        assert!(glob_match(&format!("{}*", "*a".repeat(500)), &long));
+        let deep = vec!["d"; 2_000].join("/");
+        let dirs = "**/d/".repeat(200) + "x";
+        assert!(!glob_match(&dirs, &deep));
+        assert!(glob_match(&("**/d/".repeat(200) + "d"), &deep));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

@@ -314,7 +314,9 @@ Where the first slice differs from the text above, and why:
 - **Evidence for a glob** is the first path that matched: a path the tree holds, never content.
 - **A `file` check matches files only** (evaluator version 2): a regular or executable file, or a
   symbolic link, whatever it points at. A directory is not one (`file: exists, path: src` fails),
-  nor is a submodule. Version 1 matched directories too; its rule versions are refused
+  nor is a submodule. A glob's `?` is one character, not one byte (`file?.txt` matches
+  `fileé.txt`), and matching a path takes at most the pattern's length times the path's.
+  Version 1 matched directories, and bytes; its rule versions are refused
   (`evaluator_unsupported`) until `rule apply` gives them a new version.
 - **A scan records the HEADs it reads**, under the head refresh's guards (still the default
   branch, not older than the HEAD held). A pass or a fail is `stale` when the rule has a newer

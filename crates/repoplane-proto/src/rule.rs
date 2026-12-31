@@ -11,7 +11,8 @@ use crate::id::{RuleId, RuleVersionId};
 /// What a check means, as the worker evaluates it. A change to that meaning (a bug fix
 /// included) bumps it, which makes results recorded under the earlier one history: a worker
 /// refuses a check of a version it does not implement rather than guess.
-/// 2: a `file` check matches files only (links included), never a directory.
+/// 2: a `file` check matches files only (links included), never a directory; a glob's `?` is
+/// one character, not one byte.
 pub const EVALUATOR_VERSION: i32 = 2;
 
 /// What a `file` check asks of the tree.
@@ -39,6 +40,7 @@ pub struct Check {
     )]
     pub path: Vec<String>,
     /// A pattern over the path of every file in the tree, `**` crossing directories: `**/.env`.
+    /// `*` and `?` stay within a directory, and count characters, not bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
 }
