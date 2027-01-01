@@ -238,6 +238,12 @@ impl Control {
         unimplemented!()
     }
 
+    /// The scan's frozen rules, as `start_scan` returns them: what each slice evaluates.
+    #[activity]
+    pub fn scan_checks(input: ScanId) -> Result<Vec<ScanCheck>, ActivityError> {
+        unimplemented!()
+    }
+
     /// One slice of the scan's repositories, the same however often asked.
     #[activity]
     pub fn scan_targets(input: ScanSlice) -> Result<Vec<HeadTarget>, ActivityError> {

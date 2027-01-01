@@ -282,26 +282,7 @@ impl Store {
         .await?;
         let force = force
             .ok_or_else(|| StoreError::Invalid(format!("scan {scan} is not queued or running")))?;
-        let checks: Vec<(Uuid, i32, Json<serde_json::Value>)> = sqlx::query_as(
-            "select v.id, v.evaluator_version, v.check_spec
-             from scan_rules sr join rule_versions v on v.id = sr.rule_version_id
-             where sr.scan_id = $1 order by v.id",
-        )
-        .bind(scan.uuid())
-        .fetch_all(&self.pool)
-        .await?;
-        let checks = checks
-            .into_iter()
-            .map(|(v, evaluator_version, check)| {
-                Ok(ScanCheck {
-                    version: RuleVersionId::from_uuid(v),
-                    evaluator_version,
-                    check: serde_json::from_value(check.0).map_err(|e| {
-                        StoreError::Invalid(format!("rule version {v}: stored check: {e}"))
-                    })?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let checks = self.scan_checks(scan).await?;
         let repositories: i64 = sqlx::query_scalar(
             "select count(distinct repository_id) from scan_targets where scan_id = $1",
         )
@@ -314,6 +295,30 @@ impl Store {
             repositories: u32::try_from(repositories)
                 .map_err(|_| StoreError::Invalid(format!("scan {scan}: too many targets")))?,
         })
+    }
+
+    /// The scan's frozen rules: their versions as the scan froze them, in version order.
+    pub async fn scan_checks(&self, scan: ScanId) -> Result<Vec<ScanCheck>> {
+        let checks: Vec<(Uuid, i32, Json<serde_json::Value>)> = sqlx::query_as(
+            "select v.id, v.evaluator_version, v.check_spec
+             from scan_rules sr join rule_versions v on v.id = sr.rule_version_id
+             where sr.scan_id = $1 order by v.id",
+        )
+        .bind(scan.uuid())
+        .fetch_all(&self.pool)
+        .await?;
+        checks
+            .into_iter()
+            .map(|(v, evaluator_version, check)| {
+                Ok(ScanCheck {
+                    version: RuleVersionId::from_uuid(v),
+                    evaluator_version,
+                    check: serde_json::from_value(check.0).map_err(|e| {
+                        StoreError::Invalid(format!("rule version {v}: stored check: {e}"))
+                    })?,
+                })
+            })
+            .collect()
     }
 
     /// One slice of the scan's repositories: by repository id among those frozen with the scan,

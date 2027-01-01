@@ -315,6 +315,19 @@ async fn baseline(s: &Suite) -> anyhow::Result<()> {
 /// histories for repoplane-flow's replay test, which fails when a workflow change would no
 /// longer replay the runs already in flight.
 async fn record_histories(s: &Suite, reconcile: &str, refresh: &str) -> anyhow::Result<()> {
+    record::<repoplane_flow::ReconcileWorkflow>(s, reconcile, "reconcile").await?;
+    record::<repoplane_flow::RefreshHeadsWorkflow>(s, refresh, "refresh-heads").await?;
+    let slice = format!("{refresh}-heads-1");
+    record::<repoplane_flow::ReadHeadsWorkflow>(s, &slice, "refresh-heads-slice").await
+}
+
+/// Saves one workflow's history as `tests/histories/{name}.json` of repoplane-flow, when
+/// REPOPLANE_RECORD_HISTORIES=1 on the local sandbox; otherwise does nothing.
+async fn record<W: temporalio_common::HasWorkflowDefinition>(
+    s: &Suite,
+    workflow_id: &str,
+    name: &str,
+) -> anyhow::Result<()> {
     if s.side.sandbox != "local"
         || std::env::var("REPOPLANE_RECORD_HISTORIES").as_deref() != Ok("1")
     {
@@ -322,22 +335,9 @@ async fn record_histories(s: &Suite, reconcile: &str, refresh: &str) -> anyhow::
     }
     let dir = repoplane_e2e::workspace_root().join("crates/repoplane-flow/tests/histories");
     std::fs::create_dir_all(&dir)?;
-    let rec = s
-        .stack
-        .history_json::<repoplane_flow::ReconcileWorkflow>(reconcile)
-        .await?;
-    std::fs::write(dir.join("reconcile.json"), rec)?;
-    let hrf = s
-        .stack
-        .history_json::<repoplane_flow::RefreshHeadsWorkflow>(refresh)
-        .await?;
-    std::fs::write(dir.join("refresh-heads.json"), hrf)?;
-    let slice = s
-        .stack
-        .history_json::<repoplane_flow::ReadHeadsWorkflow>(&format!("{refresh}-heads-1"))
-        .await?;
-    std::fs::write(dir.join("refresh-heads-slice.json"), slice)?;
-    eprintln!("recorded workflow histories in {}", dir.display());
+    let raw = s.stack.history_json::<W>(workflow_id).await?;
+    std::fs::write(dir.join(format!("{name}.json")), raw)?;
+    eprintln!("recorded the {name} workflow history");
     Ok(())
 }
 
@@ -631,6 +631,9 @@ async fn check_rules(s: &Suite) -> anyhow::Result<()> {
         "a rule fails somewhere: exit {code:?}\n{err}"
     );
     let scan = report.one()?;
+    record::<repoplane_flow::ScanWorkflow>(s, &scan.id.to_string(), "scan").await?;
+    let slice = format!("{}-slice-1", scan.id);
+    record::<repoplane_flow::ScanSliceWorkflow>(s, &slice, "scan-slice").await?;
     for (rule, expected) in [("e2e-readme", &no_readme), ("e2e-no-package", &package)] {
         let listed: std::collections::BTreeSet<String> = s
             .stack
@@ -1109,17 +1112,7 @@ async fn sync(s: &Suite) -> anyhow::Result<()> {
         complete == (unreadable == 0),
         "sync coverage complete {complete} with {unreadable} unreadable"
     );
-    if s.side.sandbox == "local"
-        && std::env::var("REPOPLANE_RECORD_HISTORIES").as_deref() == Ok("1")
-    {
-        let dir = repoplane_e2e::workspace_root().join("crates/repoplane-flow/tests/histories");
-        let raw = s
-            .stack
-            .history_json::<repoplane_flow::SyncWorkflow>(&r.id.to_string())
-            .await?;
-        std::fs::write(dir.join("sync.json"), raw)?;
-    }
-    Ok(())
+    record::<repoplane_flow::SyncWorkflow>(s, &r.id.to_string(), "sync").await
 }
 
 /// `sync --no-heads` reconciles and reads no HEAD; `sync` with a selector is one sync that

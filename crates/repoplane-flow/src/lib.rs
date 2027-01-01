@@ -65,7 +65,6 @@ pub struct ScanSliceInput {
     pub connection: ConnectionSpec,
     /// Evaluate every target, whatever results its revision has.
     pub force: bool,
-    pub checks: Vec<activities::ScanCheck>,
     pub slice: activities::ScanSlice,
 }
 

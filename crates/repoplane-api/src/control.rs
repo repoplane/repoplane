@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use repoplane_flow::activities::{
     PlanScan, ReconcileFailed, RecordHeads, RecordPage, RecordScan, RefreshFailed, RefreshSlice,
-    ScanFailed, ScanSlice, ScanStart, SyncFailed, Todo,
+    ScanCheck, ScanFailed, ScanSlice, ScanStart, SyncFailed, Todo,
 };
 use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
 use repoplane_proto::inventory::{HeadTarget, SyncHeads, UnseenRepo};
@@ -170,6 +170,15 @@ impl ControlActivities {
         id: ScanId,
     ) -> Result<ScanStart, ActivityError> {
         self.store.start_scan(id).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::ScanChecks)]
+    pub async fn scan_checks(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        id: ScanId,
+    ) -> Result<Vec<ScanCheck>, ActivityError> {
+        self.store.scan_checks(id).await.map_err(failure)
     }
 
     #[activity(definition = repoplane_flow::activities::control_defs::ScanTargets)]

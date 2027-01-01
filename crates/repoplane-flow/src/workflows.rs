@@ -17,6 +17,7 @@ use temporalio_workflow::common::protos::temporal::api::failure::v1::Failure;
 use temporalio_workflow::common::protos::temporal::api::failure::v1::failure::FailureInfo;
 use temporalio_workflow::{RetryPolicy, WorkflowTermination, join_all};
 
+use repoplane_proto::id::{RuleVersionId, ScanId};
 use repoplane_proto::inventory::ConnectionSpec;
 use repoplane_proto::scan::MAX_EVIDENCE;
 
@@ -640,7 +641,6 @@ async fn scan(ctx: &mut WorkflowContext<ScanWorkflow>, input: &ScanInput) -> Res
             ScanSliceInput {
                 connection: c.clone(),
                 force: start.force,
-                checks: start.checks.clone(),
                 slice: ScanSlice {
                     scan: input.scan,
                     offset: k * size,
@@ -683,16 +683,39 @@ fn scan_slice_size(checks: &[ScanCheck]) -> u32 {
     ((SLICE_HISTORY / per_repository) as u32).clamp(1, TARGETS)
 }
 
-/// The most one `record_scan` carries, as JSON: a quarter of Temporal's 2 MiB payload limit.
+/// The most one `record_scan` weighs, as JSON, its scan and rule versions included: a quarter
+/// of Temporal's 2 MiB payload limit.
 const RECORD_BYTES: usize = 512 * 1024;
 
-/// Results cut into runs of at most `budget` bytes as JSON, in order: the same cut on every
-/// replay. One result larger than the budget is a run of its own (an evaluation's own size is
-/// bounded: its checks' count, and each verdict's evidence).
-fn record_batches(results: Vec<TargetResult>, budget: usize) -> Vec<Vec<TargetResult>> {
-    let mut batches: Vec<Vec<TargetResult>> = Vec::new();
+/// A slice's results as the `record_scan`s that carry them, each at most [`RECORD_BYTES`].
+fn records(scan: ScanId, checks: &[RuleVersionId], results: Vec<TargetResult>) -> Vec<RecordScan> {
+    let envelope = RecordScan {
+        scan,
+        checks: checks.to_vec(),
+        results: Vec::new(),
+    };
+    let room = RECORD_BYTES.saturating_sub(serde_json::to_vec(&envelope).map_or(0, |b| b.len()));
+    batches(results, room)
+        .into_iter()
+        .map(|results| RecordScan {
+            results,
+            ..envelope.clone()
+        })
+        .collect()
+}
+
+/// What one wave of evaluations sends Temporal: half of the 4 MB it takes in one message, as a
+/// workflow task's commands all go in one. Each evaluation carries its checks, so a slice with
+/// many large rules evaluates in several waves, one after another; with few, in one.
+const WAVE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Items cut into runs of at most `budget` bytes as JSON, in order: the same cut on every
+/// replay. One item larger than the budget is a run of its own (an evaluation's or a result's
+/// own size is bounded: its checks' count and size, and each verdict's evidence).
+fn batches<T: serde::Serialize>(items: Vec<T>, budget: usize) -> Vec<Vec<T>> {
+    let mut batches: Vec<Vec<T>> = Vec::new();
     let mut used = 0;
-    for r in results {
+    for r in items {
         let size = serde_json::to_vec(&r).map_or(0, |b| b.len()) + 1;
         match batches.last_mut() {
             Some(last) if used + size <= budget => last.push(r),
@@ -730,7 +753,12 @@ async fn scan_slice(
 ) -> Result<(), Stop> {
     let c = &input.connection;
     let scan = input.slice.scan;
-    let versions: Vec<_> = input.checks.iter().map(|k| k.version).collect();
+    // Read here, not passed in: the parent starts every slice in one workflow task, and the
+    // checks of each in its input would be that task's size times the slices.
+    let checks = ctx
+        .execute_activity(Control::scan_checks, scan, control())
+        .await?;
+    let versions: Vec<_> = checks.iter().map(|k| k.version).collect();
     let targets = ctx
         .execute_activity(Control::scan_targets, input.slice.clone(), control())
         .await?;
@@ -764,23 +792,28 @@ async fn scan_slice(
             control(),
         )
         .await?;
-    let evaluations = join_all(todos.iter().map(|todo| {
-        ctx.execute_activity(
-            Forge::evaluate,
-            Evaluate {
-                connection: c.clone(),
-                target: targets[todo.target as usize].clone(),
-                observed: todo.revision.clone(),
-                checks: todo
-                    .rules
-                    .iter()
-                    .map(|&r| (r, input.checks[r as usize].clone()))
-                    .collect(),
-            },
-            forge(c),
+    let inputs: Vec<Evaluate> = todos
+        .iter()
+        .map(|todo| Evaluate {
+            connection: c.clone(),
+            target: targets[todo.target as usize].clone(),
+            observed: todo.revision.clone(),
+            checks: todo
+                .rules
+                .iter()
+                .map(|&r| (r, checks[r as usize].clone()))
+                .collect(),
+        })
+        .collect();
+    let mut evaluations = Vec::with_capacity(inputs.len());
+    for wave in batches(inputs, WAVE_BYTES) {
+        let done = join_all(
+            wave.into_iter()
+                .map(|e| ctx.execute_activity(Forge::evaluate, e, forge(c))),
         )
-    }))
-    .await;
+        .await;
+        evaluations.extend(done);
+    }
     let mut results = Vec::with_capacity(evaluations.len());
     for (todo, evaluated) in todos.iter().zip(evaluations) {
         results.push(TargetResult {
@@ -789,17 +822,9 @@ async fn scan_slice(
             evaluated: evaluated?,
         });
     }
-    for batch in record_batches(results, RECORD_BYTES) {
-        ctx.execute_activity(
-            Control::record_scan,
-            RecordScan {
-                scan,
-                checks: versions.clone(),
-                results: batch,
-            },
-            control(),
-        )
-        .await?;
+    for record in records(scan, &versions, results) {
+        ctx.execute_activity(Control::record_scan, record, control())
+            .await?;
     }
     Ok(())
 }
@@ -823,7 +848,7 @@ mod tests {
     fn no_slice_payload_outgrows_temporal() {
         use crate::activities::{Evaluated, ScanCheck, Todo};
         use repoplane_proto::forge::ForgeKind;
-        use repoplane_proto::id::{ConnectionId, RuleVersionId, ScanId};
+        use repoplane_proto::id::ConnectionId;
         use repoplane_proto::inventory::{HeadTarget, ObservedHead, UnreadKind};
         use repoplane_proto::rule::{Check, FileCheck};
         use repoplane_proto::scan::{MAX_RULES, Outcome, Verdict};
@@ -880,14 +905,15 @@ mod tests {
         let input = ScanSliceInput {
             connection: connection.clone(),
             force: false,
-            checks: checks.clone(),
             slice: ScanSlice {
                 scan,
                 offset: 0,
                 limit: slice,
             },
         };
-        assert!(size(&input) < LIMIT, "slice input {}", size(&input));
+        // The parent starts every slice in one workflow task, one message Temporal refuses over
+        // 4 MB: a slice's input holds no checks, so even 1,000 slices stay far below.
+        assert!(size(&input) < 1024, "slice input {}", size(&input));
 
         // The forges' largest, in the widest characters they allow: a GitLab path 20 groups
         // deep of 255 characters each (ASCII only), a branch of 250 four-byte characters.
@@ -901,6 +927,16 @@ mod tests {
         // The fullest slice.
         let targets: Vec<HeadTarget> = (0..TARGETS).map(target).collect();
         assert!(size(&targets) < LIMIT, "targets {}", size(&targets));
+        // A slice reads every HEAD at once: one workflow task's commands, one message.
+        let read = crate::activities::ReadHead {
+            connection: connection.clone(),
+            target: target(0),
+        };
+        assert!(
+            size(&read) * TARGETS as usize <= WAVE_BYTES,
+            "a slice's HEAD reads {}",
+            size(&read) * TARGETS as usize
+        );
 
         let unread = |k: u32| ObservedHead {
             external_id: format!("{k:020}"),
@@ -955,10 +991,35 @@ mod tests {
                 .collect(),
         };
         assert!(
-            size(&evaluate) < LIMIT,
+            size(&evaluate) <= WAVE_BYTES,
             "evaluate input {}",
             size(&evaluate)
         );
+        // A slice's evaluations, every one with every check, go in waves of at most
+        // WAVE_BYTES: each wave is one workflow task's commands.
+        let waves = batches(vec![evaluate.clone(); slice as usize], WAVE_BYTES);
+        assert!(waves.len() > 1);
+        for w in &waves {
+            assert!(size(w) <= WAVE_BYTES, "a wave {}", size(w));
+        }
+        assert_eq!(waves.iter().map(Vec::len).sum::<usize>(), slice as usize);
+        let usual = Evaluate {
+            checks: typical
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, c)| (i as u16, c))
+                .collect(),
+            target: HeadTarget {
+                external_id: "12345".into(),
+                full_name: "acme/platform/billing-api".into(),
+                default_branch: Some("main".into()),
+                archived: false,
+            },
+            ..evaluate.clone()
+        };
+        let one = batches(vec![usual; TARGETS as usize], WAVE_BYTES);
+        assert_eq!(one.len(), 1, "ten typical rules evaluate in one wave");
         let failed = Verdict {
             outcome: Outcome::Fail,
             reason: Some("not_found".into()),
@@ -985,19 +1046,15 @@ mod tests {
             + size(&evaluate) * slice as usize;
         assert!(history <= SLICE_HISTORY, "a slice's history {history}");
         let ids: Vec<String> = results.iter().map(|r| r.external_id.clone()).collect();
-        let batches = record_batches(results, RECORD_BYTES);
-        assert!(batches.len() > 1);
-        for b in &batches {
-            let record = RecordScan {
-                scan,
-                checks: checks.iter().map(|c| c.version).collect(),
-                results: b.clone(),
-            };
-            assert!(size(&record) < LIMIT, "record {}", size(&record));
+        let versions: Vec<_> = checks.iter().map(|c| c.version).collect();
+        let records = records(scan, &versions, results);
+        assert!(records.len() > 1);
+        for r in &records {
+            assert!(size(r) <= RECORD_BYTES, "record {}", size(r));
         }
-        let kept: Vec<String> = batches
+        let kept: Vec<String> = records
             .into_iter()
-            .flatten()
+            .flat_map(|r| r.results)
             .map(|r| r.external_id)
             .collect();
         assert_eq!(kept, ids, "every result, in order");
