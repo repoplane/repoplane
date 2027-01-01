@@ -298,6 +298,31 @@ is refused over `http://` unless the address is loopback, such as a TLS-terminat
   - A fifth adds a connection to a host the worker holds no token for: the run fails at once,
     naming the host.
 
+## Upgrading
+
+Workflows are not versioned yet: a change to a workflow's steps, or to the inputs of its
+activities, is made in place. Temporal replays a run's recorded history through the code of the
+`repoplane-api` that picks the run up, so a run started by the previous version and still in
+flight after the upgrade cannot go on: its workflow task fails on every attempt
+(nondeterminism).
+
+- **Before:** let runs finish. A run lasts seconds to minutes; the Temporal UI, or
+  `temporal workflow list --query 'ExecutionStatus="Running"'`, shows any in flight.
+- **During:** replace `repoplane-api` and `repoplane-worker` together, and never run two versions
+  of either side by side: a rolling update hands runs to both codes, and an old worker cannot
+  read a new activity's input.
+- **After, if a run was caught:** nothing to do by hand. Reading it (`run show`, `--wait`, or a
+  reconcile requested while it holds the connection) has the API ask Temporal about it; once
+  its task has failed 5 times in a row the API terminates it and records it failed, saying
+  why. Request it again: the new run is the new code's.
+
+A change that breaks replay shows in `make unit`: the recorded histories
+(`crates/repoplane-flow/tests/histories`) no longer replay. Re-recording them is the decision to
+break runs in flight, and the PR says so. Before an install whose runs must survive an upgrade
+(Hybrid first, where workers are upgraded by the customer, on their own schedule), workflow
+changes go through Temporal's versioning (`patched`, or worker versioning), and histories of the
+previous release are kept and replayed rather than replaced.
+
 ## Known gaps
 
 - A reconcile's history carries every page it recorded: about 1.8 MB for 2,139 repositories,
