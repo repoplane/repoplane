@@ -23,7 +23,7 @@ use repoplane_proto::scan::MAX_EVIDENCE;
 use crate::activities::{
     Control, Evaluate, FORGE_ATTEMPTS, FORGE_HEARTBEAT_TIMEOUT, Forge, ListPage, Lookup,
     Observation, PlanScan, ReadHead, ReconcileFailed, RecordHeads, RecordPage, RecordScan,
-    RefreshFailed, ScanCheck, ScanFailed, ScanSlice, SyncFailed, TargetResult,
+    RefreshFailed, RefreshSlice, ScanCheck, ScanFailed, ScanSlice, SyncFailed, TargetResult,
 };
 use crate::{
     CONTROL_QUEUE, CheckInput, CheckOutcome, LookupsInput, ReadHeadsInput, ReconcileInput,
@@ -40,6 +40,10 @@ use crate::{
 /// Lookups and HEAD reads beyond it go to child workflows of this many each; it is a limit to
 /// stay under, not a speed setting.
 const SLICE: usize = 1_000;
+
+/// The most repositories in a head refresh's or a scan's slice: their snapshots, as large as
+/// forges make them, are one payload (the slice's targets), under Temporal's 2 MiB.
+const TARGETS: u32 = 500;
 
 /// A forge call. Its HTTP layer already waits out rate limits for up to ten minutes per
 /// request, so an attempt may take that long; between attempts Temporal backs off. A failure the
@@ -397,9 +401,10 @@ async fn lookups(
     record_for(ctx, input.reconcile, still_there).await
 }
 
-/// The second step of `sync`, or `POST …/head-refreshes`: reads the default-branch HEAD of the repositories the refresh was
-/// given and records them, in child workflows of at most [`SLICE`] repositories that all run at
-/// once. Lists nothing, changes nothing but HEADs.
+/// The second step of `sync`, or `POST …/head-refreshes`: reads the default-branch HEAD of the
+/// repositories the refresh was given and records them, in child workflows of at most
+/// [`TARGETS`] repositories that all run at once and each read their own. Lists nothing,
+/// changes nothing but HEADs.
 #[workflow]
 #[derive(Default)]
 pub struct RefreshHeadsWorkflow;
@@ -435,16 +440,19 @@ async fn refresh(
     input: &RefreshHeadsInput,
 ) -> Result<(), Stop> {
     let c = &input.connection;
-    let targets = ctx
+    let repositories = ctx
         .execute_activity(Control::start_refresh, input.refresh, control())
         .await?;
-    let slices = targets.chunks(SLICE).enumerate().map(|(k, targets)| {
+    let slices = (0..repositories.div_ceil(TARGETS)).map(|k| {
         ctx.start_child_workflow(
             ReadHeadsWorkflow::run,
             ReadHeadsInput {
-                refresh: input.refresh,
                 connection: c.clone(),
-                targets: targets.to_vec(),
+                slice: RefreshSlice {
+                    refresh: input.refresh,
+                    offset: k * TARGETS,
+                    limit: TARGETS,
+                },
             },
             ChildWorkflowOptions::workflow_id(format!("{}-heads-{}", input.refresh, k + 1)),
         )
@@ -461,8 +469,9 @@ async fn refresh(
     Ok(())
 }
 
-/// One slice of a head refresh (at most [`SLICE`] targets): every HEAD read at once, then
-/// recorded. The parent records the failure if it fails.
+/// One slice of a head refresh (at most [`TARGETS`] repositories): its repositories read from
+/// the store, every HEAD read at once, then recorded. The parent records the failure if it
+/// fails.
 #[workflow]
 #[derive(Default)]
 pub struct ReadHeadsWorkflow;
@@ -482,7 +491,11 @@ async fn read_heads(
     input: ReadHeadsInput,
 ) -> Result<(), Stop> {
     let c = &input.connection;
-    let reads = join_all(input.targets.into_iter().map(|target| {
+    let refresh = input.slice.refresh;
+    let targets = ctx
+        .execute_activity(Control::refresh_targets, input.slice, control())
+        .await?;
+    let reads = join_all(targets.into_iter().map(|target| {
         ctx.execute_activity(
             Forge::read_head,
             ReadHead {
@@ -497,10 +510,7 @@ async fn read_heads(
     if !heads.is_empty() {
         ctx.execute_activity(
             Control::record_heads,
-            RecordHeads {
-                refresh: input.refresh,
-                heads,
-            },
+            RecordHeads { refresh, heads },
             control(),
         )
         .await?;
@@ -584,8 +594,8 @@ async fn sync(ctx: &mut WorkflowContext<SyncWorkflow>, input: &SyncInput) -> Res
 
 /// `check`: evaluates rules against one connection's repositories at their default-branch HEAD
 /// (docs/design/check-rules.md). The rules' versions and each rule's targets were frozen when
-/// the scan was requested; the targets go to child workflows of at most [`SLICE`] each, which
-/// all run at once and each observe, plan, evaluate and record their own.
+/// the scan was requested; the targets go to child workflows sized by [`scan_slice_size`],
+/// which all run at once and each read, observe, plan, evaluate and record their own.
 #[workflow]
 #[derive(Default)]
 pub struct ScanWorkflow;
@@ -655,11 +665,7 @@ const SLICE_HISTORY: usize = 16 * 1024 * 1024;
 /// [`MAX_EVIDENCE`] characters each, and its outcome.
 const VERDICT_BYTES: usize = 2 * MAX_EVIDENCE + 100;
 
-/// The most repositories in a scan slice: their snapshots, as large as forges make them, are
-/// one payload (the slice's targets).
-const SCAN_SLICE: u32 = 500;
-
-/// Repositories per scan slice: [`SCAN_SLICE`] while the checks are few and small, fewer as
+/// Repositories per scan slice: [`TARGETS`] while the checks are few and small, fewer as
 /// they grow, so a slice's history stays within [`SLICE_HISTORY`] whatever the rules. A
 /// repository costs its snapshot and HEAD (2 KiB at most), its checks sent to the worker,
 /// and each verdict twice: evaluated, then recorded.
@@ -669,7 +675,7 @@ fn scan_slice_size(checks: &[ScanCheck]) -> u32 {
             .iter()
             .map(|c| serde_json::to_vec(c).map_or(0, |b| b.len()) + 2 * VERDICT_BYTES)
             .sum::<usize>();
-    ((SLICE_HISTORY / per_repository) as u32).clamp(1, SCAN_SLICE)
+    ((SLICE_HISTORY / per_repository) as u32).clamp(1, TARGETS)
 }
 
 /// The most one `record_scan` carries, as JSON: a quarter of Temporal's 2 MiB payload limit.
@@ -800,18 +806,20 @@ mod tests {
         ActivityFailureInfo, TimeoutFailureInfo,
     };
 
-    /// Temporal refuses a payload over 2 MiB. Whatever the rule count (up to
+    /// Temporal refuses a payload over 2 MiB. A head refresh's slice reads its targets and
+    /// records their HEADs in one payload each, under it whatever the repositories. Whatever
+    /// the rule count (up to
     /// [`repoplane_proto::scan::MAX_RULES`]), each check as large as applying allows, every
     /// verdict a failure with its evidence as long as it is kept, and every unread reason
     /// too, no scan payload reaches it: a slice's input, the targets it reads, its
     /// observations, its plan, each evaluation's input and output, and each record. Batches
     /// keep every result, in order, and a slice's whole history stays far below Temporal's.
     #[test]
-    fn no_scan_payload_outgrows_temporal() {
+    fn no_slice_payload_outgrows_temporal() {
         use crate::activities::{Evaluated, ScanCheck, Todo};
         use repoplane_proto::forge::ForgeKind;
         use repoplane_proto::id::{ConnectionId, RuleVersionId, ScanId};
-        use repoplane_proto::inventory::{ObservedHead, RepoSnapshot, UnreadKind};
+        use repoplane_proto::inventory::{HeadTarget, ObservedHead, RepoSnapshot, UnreadKind};
         use repoplane_proto::rule::{Check, FileCheck};
         use repoplane_proto::scan::{MAX_RULES, Outcome, Verdict};
 
@@ -868,7 +876,7 @@ mod tests {
             "ten typical rules: {}",
             scan_slice_size(&typical)
         );
-        assert_eq!(scan_slice_size(&typical[..1]), SCAN_SLICE);
+        assert_eq!(scan_slice_size(&typical[..1]), TARGETS);
         let input = ScanSliceInput {
             connection: connection.clone(),
             force: false,
@@ -897,7 +905,7 @@ mod tests {
             locator: "l".repeat(300),
         };
         // The fullest slice: as many repositories as one rule allows.
-        let targets: Vec<RepoSnapshot> = (0..SCAN_SLICE).map(repo).collect();
+        let targets: Vec<RepoSnapshot> = (0..TARGETS).map(repo).collect();
         assert!(size(&targets) < LIMIT, "targets {}", size(&targets));
 
         let unread = |k: u32| ObservedHead {
@@ -912,7 +920,7 @@ mod tests {
             scan,
             force: false,
             checks: checks.iter().map(|c| c.version).collect(),
-            targets: (0..SCAN_SLICE)
+            targets: (0..TARGETS)
                 .map(|k| Observation {
                     external_id: format!("{k:020}"),
                     head: unread(k),
@@ -920,6 +928,15 @@ mod tests {
                 .collect(),
         };
         assert!(size(&plan) < LIMIT, "plan input {}", size(&plan));
+
+        // A head refresh's slice: its targets, and every HEAD it records, all unread.
+        let heads: Vec<HeadTarget> = (0..TARGETS).map(|k| HeadTarget { repo: repo(k) }).collect();
+        assert!(size(&heads) < LIMIT, "refresh targets {}", size(&heads));
+        let record = RecordHeads {
+            refresh: repoplane_proto::id::HeadRefreshId::new(),
+            heads: (0..TARGETS).map(unread).collect(),
+        };
+        assert!(size(&record) < LIMIT, "recorded heads {}", size(&record));
         let todos: Vec<Todo> = (0..slice)
             .map(|k| Todo {
                 target: k,

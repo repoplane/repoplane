@@ -19,7 +19,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::repos::{SelectorArgs, selector_condition, unselected_reason};
-use crate::runs::{LOCK_HEADS, Target, write_head};
+use crate::runs::{LOCK_HEADS, SNAPSHOT_COLUMNS, SnapshotRow, Target, write_head};
 use crate::{Result, Store, StoreError, parse_status};
 
 #[derive(sqlx::FromRow)]
@@ -59,19 +59,6 @@ struct FindingRow {
     outcome: String,
     reason: Option<String>,
     path: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct TargetRow {
-    external_id: String,
-    full_name: String,
-    name: String,
-    default_branch: Option<String>,
-    archived: bool,
-    topics: Option<Vec<String>>,
-    empty: bool,
-    web_url: Option<String>,
-    locator: String,
 }
 
 /// What a HEAD read says a target is: the observation, its revision when it has one, and
@@ -333,36 +320,22 @@ impl Store {
     /// so a slice asked again is the same slice. Of those, the ones still active with a locator
     /// are returned; the others stay unchecked.
     pub async fn scan_targets(&self, s: &ScanSlice) -> Result<Vec<RepoSnapshot>> {
-        let rows: Vec<TargetRow> = sqlx::query_as(
+        let rows: Vec<SnapshotRow> = sqlx::query_as(&format!(
             "with slice as (
                  select distinct repository_id from scan_targets where scan_id = $1
                  order by repository_id offset $2 limit $3
              )
-             select r.external_id, r.full_name, r.name, r.default_branch,
-                    r.archived, r.topics, r.empty, r.web_url, r.locator
+             select {SNAPSHOT_COLUMNS}
              from slice join repositories r on r.id = slice.repository_id
              where r.status = 'active' and r.locator <> ''
-             order by r.id",
-        )
+             order by r.id"
+        ))
         .bind(s.scan.uuid())
         .bind(i64::from(s.offset))
         .bind(i64::from(s.limit))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|t| RepoSnapshot {
-                external_id: t.external_id,
-                full_name: t.full_name,
-                name: t.name,
-                default_branch: t.default_branch,
-                archived: t.archived,
-                topics: t.topics,
-                empty: t.empty,
-                web_url: t.web_url,
-                locator: t.locator,
-            })
-            .collect())
+        Ok(rows.into_iter().map(RepoSnapshot::from).collect())
     }
 
     /// Records what each target's HEAD read found, reuses the results its revision already

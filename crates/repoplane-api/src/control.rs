@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use repoplane_flow::activities::{
-    PlanScan, ReconcileFailed, RecordHeads, RecordPage, RecordScan, RefreshFailed, ScanFailed,
-    ScanSlice, ScanStart, SyncFailed, Todo,
+    PlanScan, ReconcileFailed, RecordHeads, RecordPage, RecordScan, RefreshFailed, RefreshSlice,
+    ScanFailed, ScanSlice, ScanStart, SyncFailed, Todo,
 };
 use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
 use repoplane_proto::inventory::{HeadTarget, RepoSnapshot, SyncHeads, UnseenRepo};
@@ -90,8 +90,17 @@ impl ControlActivities {
         self: Arc<Self>,
         _ctx: ActivityContext,
         id: HeadRefreshId,
-    ) -> Result<Vec<HeadTarget>, ActivityError> {
+    ) -> Result<u32, ActivityError> {
         self.store.start_refresh(id).await.map_err(failure)
+    }
+
+    #[activity(definition = repoplane_flow::activities::control_defs::RefreshTargets)]
+    pub async fn refresh_targets(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RefreshSlice,
+    ) -> Result<Vec<HeadTarget>, ActivityError> {
+        self.store.refresh_targets(&input).await.map_err(failure)
     }
 
     #[activity(definition = repoplane_flow::activities::control_defs::RecordHeads)]

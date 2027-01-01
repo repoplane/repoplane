@@ -26,7 +26,7 @@ pub use workflows::{
 use serde::{Deserialize, Serialize};
 
 use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
-use repoplane_proto::inventory::{ConnectionSpec, HeadTarget};
+use repoplane_proto::inventory::{ConnectionSpec, RefreshSlice};
 
 /// The task queue of `repoplane-api`'s control worker: workflows and Postgres activities.
 pub const CONTROL_QUEUE: &str = "repoplane-control";
@@ -80,9 +80,8 @@ pub struct LookupsInput {
 /// One slice of a head refresh's targets, run as a child workflow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadHeadsInput {
-    pub refresh: HeadRefreshId,
     pub connection: ConnectionSpec,
-    pub targets: Vec<HeadTarget>,
+    pub slice: RefreshSlice,
 }
 
 /// `connection add`'s check, run before the connection is recorded.
