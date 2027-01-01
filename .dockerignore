@@ -1,0 +1,3 @@
+# The release images are built from prebuilt binaries only (release/Dockerfile).
+*
+!dist
