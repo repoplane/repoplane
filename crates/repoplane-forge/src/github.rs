@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, Response};
 use repoplane_proto::ForgeKind;
-use repoplane_proto::inventory::RepoSnapshot;
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -195,13 +195,13 @@ impl Lister for Github {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
-        let remotes = repos.iter().map(|r| self.remote(&r.snapshot)).collect();
+    async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<crate::Head, ForgeError>> {
+        let remotes = repos.iter().map(|r| self.remote(r)).collect();
         git::heads(FORGE, remotes, &self.git).await
     }
 
-    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
+    async fn tree(&self, repo: &HeadTarget) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git)).await
     }
 
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than
@@ -226,7 +226,7 @@ impl Lister for Github {
 impl Github {
     /// `{git base}/{owner}/{repo}.git`, built from the configured base, never from a URL the
     /// forge sent: the credential only ever goes to the host the connection names.
-    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
+    fn remote(&self, s: &HeadTarget) -> Result<git::Remote, ForgeError> {
         let (owner, name) = s
             .full_name
             .split_once('/')
@@ -357,7 +357,7 @@ mod tests {
             ScriptedTransport::reply(200, "[]")
         }));
         let s: Repo = serde_json::from_value(repo(1, "billing-api")).unwrap();
-        let r = g.remote(&s.into_listed().snapshot).unwrap();
+        let r = g.remote(&(&s.into_listed().snapshot).into()).unwrap();
         assert_eq!(r.url.as_str(), "https://github.com/acme/billing-api.git");
         assert_eq!(r.branch.as_deref(), Some("main"));
     }
@@ -594,11 +594,11 @@ mod tests {
             .into_listed()
             .snapshot;
         assert!(s.empty, "the listing guesses it empty");
-        let remote = g.remote(&s).unwrap();
+        let remote = g.remote(&(&s).into()).unwrap();
         assert_eq!(remote.branch.as_deref(), Some("main"));
         let mut none = s.clone();
         none.default_branch = None;
-        assert_eq!(g.remote(&none).unwrap().branch, None);
+        assert_eq!(g.remote(&(&none).into()).unwrap().branch, None);
     }
 
     /// The first page's `last` link names page 3: pages 2 and 3 can be fetched at once, but

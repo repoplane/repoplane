@@ -10,8 +10,10 @@ use std::time::Duration;
 use repoplane_flow::activities::{
     Evaluate, Evaluated, ListPage, ListedPage, Lookup, MAX_RATE_LIMIT_WAIT, ReadHead, ScanCheck,
 };
-use repoplane_forge::{ForgeError, Head, Listed, Lister, Transport, Tree};
-use repoplane_proto::inventory::{ConnectionSpec, ObservedHead, RepoSnapshot, UnreadKind};
+use repoplane_forge::{ForgeError, Head, Lister, Transport, Tree};
+use repoplane_proto::inventory::{
+    ConnectionSpec, HeadTarget, ObservedHead, RepoSnapshot, UnreadKind,
+};
 use repoplane_proto::rule::EVALUATOR_VERSION;
 use repoplane_proto::scan::{EMPTY, Outcome, Verdict, reason};
 use temporalio_macros::activities;
@@ -137,7 +139,7 @@ impl ForgeActivities {
         let cancel = CancellationToken::new();
         let lister = self.lister(&input.connection, cancel.clone())?;
         alive(&ctx, &cancel, async {
-            read_head(lister.as_ref(), input.target.repo)
+            read_head(lister.as_ref(), input.target)
                 .await
                 .map_err(failure)
         })
@@ -153,9 +155,14 @@ impl ForgeActivities {
         let cancel = CancellationToken::new();
         let lister = self.lister(&input.connection, cancel.clone())?;
         alive(&ctx, &cancel, async {
-            evaluate(lister.as_ref(), input.repo, &input.observed, &input.checks)
-                .await
-                .map_err(failure)
+            evaluate(
+                lister.as_ref(),
+                input.target,
+                &input.observed,
+                &input.checks,
+            )
+            .await
+            .map_err(failure)
         })
         .await
     }
@@ -186,17 +193,15 @@ pub async fn lookup(lister: &dyn Lister, id: &str) -> Result<Option<RepoSnapshot
 /// refresh goes on with the others.
 pub async fn read_head(
     lister: &dyn Lister,
-    repo: RepoSnapshot,
+    target: HeadTarget,
 ) -> Result<ObservedHead, ForgeError> {
-    let listed = [Listed { snapshot: repo }];
     let answer = lister
-        .heads(&listed)
+        .heads(std::slice::from_ref(&target))
         .await
         .into_iter()
         .next()
         .ok_or_else(|| ForgeError::protocol("worker", "heads() answered for no repository"))?;
-    let [Listed { snapshot }] = listed;
-    let branch = snapshot
+    let branch = target
         .default_branch
         .as_deref()
         .unwrap_or("(none recorded)");
@@ -228,8 +233,8 @@ pub async fn read_head(
         Err(e) => return Err(e),
     };
     Ok(ObservedHead {
-        external_id: snapshot.external_id,
-        branch: snapshot.default_branch,
+        external_id: target.external_id,
+        branch: target.default_branch,
         head,
         unread: unread.map(repoplane_proto::scan::evidence),
         unread_kind,
@@ -244,7 +249,7 @@ pub async fn read_head(
 /// gone) is a verdict, never a failed scan. Only verdicts leave: no content, no git output.
 pub async fn evaluate(
     lister: &dyn Lister,
-    repo: RepoSnapshot,
+    target: HeadTarget,
     observed: &str,
     checks: &[(u16, ScanCheck)],
 ) -> Result<Evaluated, ForgeError> {
@@ -258,11 +263,11 @@ pub async fn evaluate(
             .bounded(),
         )
     };
-    let branch = repo.default_branch.clone().unwrap_or_default();
+    let branch = target.default_branch.clone().unwrap_or_default();
     let (revision, entries) = if observed == EMPTY {
         (EMPTY.to_string(), Vec::new())
     } else {
-        match lister.tree(&Listed { snapshot: repo }).await {
+        match lister.tree(&target).await {
             Ok(Tree::At { commit, entries }) => (commit, entries),
             Ok(Tree::Empty) => (EMPTY.to_string(), Vec::new()),
             Ok(Tree::MissingBranch) => {
@@ -366,7 +371,9 @@ mod tests {
     #[tokio::test]
     async fn a_head_names_its_branch() {
         let fake = Fake::new(HashMap::new());
-        let head = read_head(&fake, listed("1", "a").snapshot).await.unwrap();
+        let head = read_head(&fake, (&listed("1", "a").snapshot).into())
+            .await
+            .unwrap();
         assert_eq!(head.external_id, "1");
         assert_eq!(head.branch.as_deref(), Some("main"));
         assert_eq!(head.head, Some("a".repeat(40)));
@@ -378,7 +385,9 @@ mod tests {
     #[tokio::test]
     async fn a_forbidden_repository_is_unread_not_a_failure() {
         let fake = Fake::new(HashMap::new()).forbidden("4").failing("5", false);
-        let head = read_head(&fake, listed("4", "d").snapshot).await.unwrap();
+        let head = read_head(&fake, (&listed("4", "d").snapshot).into())
+            .await
+            .unwrap();
         assert_eq!(head.head, None);
         assert!(
             head.unread.as_deref().is_some_and(|r| r.contains("403")),
@@ -386,8 +395,14 @@ mod tests {
             head.unread
         );
         assert_eq!(head.unread_kind, UnreadKind::Refused);
-        assert!(read_head(&fake, listed("5", "e").snapshot).await.is_err());
-        let read = read_head(&fake, listed("6", "f").snapshot).await.unwrap();
+        assert!(
+            read_head(&fake, (&listed("5", "e").snapshot).into())
+                .await
+                .is_err()
+        );
+        let read = read_head(&fake, (&listed("6", "f").snapshot).into())
+            .await
+            .unwrap();
         assert!(read.head.is_some() && read.unread.is_none());
     }
 
@@ -405,16 +420,22 @@ mod tests {
                 },
             )
             .answering("3", Head::Gone);
-        let empty = read_head(&fake, listed("1", "a").snapshot).await.unwrap();
+        let empty = read_head(&fake, (&listed("1", "a").snapshot).into())
+            .await
+            .unwrap();
         assert_eq!((empty.head, empty.unread), (None, None));
 
-        let moved = read_head(&fake, listed("2", "b").snapshot).await.unwrap();
+        let moved = read_head(&fake, (&listed("2", "b").snapshot).into())
+            .await
+            .unwrap();
         assert_eq!(moved.head, None);
         assert_eq!(moved.unread_kind, UnreadKind::MissingBranch);
         let why = moved.unread.unwrap();
         assert!(why.contains("main") && why.contains("trunk"), "{why}");
 
-        let gone = read_head(&fake, listed("3", "c").snapshot).await.unwrap();
+        let gone = read_head(&fake, (&listed("3", "c").snapshot).into())
+            .await
+            .unwrap();
         assert_eq!(gone.unread_kind, UnreadKind::Gone);
         assert!(gone.unread.is_some());
     }
@@ -455,9 +476,14 @@ mod tests {
             Evaluated::Unfetched(v) => panic!("unfetched: {v:?}"),
         };
         let (revision, verdicts) = tree(
-            evaluate(&fake, listed("1", "a").snapshot, &"b".repeat(40), &checks)
-                .await
-                .unwrap(),
+            evaluate(
+                &fake,
+                (&listed("1", "a").snapshot).into(),
+                &"b".repeat(40),
+                &checks,
+            )
+            .await
+            .unwrap(),
         );
         assert_eq!(revision, "b".repeat(40));
         let outcomes: Vec<_> = verdicts.iter().map(|(i, v)| (*i, v.outcome)).collect();
@@ -471,9 +497,14 @@ mod tests {
         );
 
         let (revision, verdicts) = tree(
-            evaluate(&fake, listed("2", "b").snapshot, EMPTY, &checks[..1])
-                .await
-                .unwrap(),
+            evaluate(
+                &fake,
+                (&listed("2", "b").snapshot).into(),
+                EMPTY,
+                &checks[..1],
+            )
+            .await
+            .unwrap(),
         );
         assert_eq!(revision, EMPTY);
         assert_eq!(verdicts[0].1.outcome, Outcome::Fail);
@@ -485,7 +516,7 @@ mod tests {
 
         let e = evaluate(
             &fake,
-            listed("3", "c").snapshot,
+            (&listed("3", "c").snapshot).into(),
             &"c".repeat(40),
             &checks[..1],
         )
@@ -502,7 +533,9 @@ mod tests {
     #[tokio::test]
     async fn a_disabled_repository_is_unread_not_empty() {
         let fake = Fake::new(HashMap::new()).unreadable("7");
-        let head = read_head(&fake, listed("7", "g").snapshot).await.unwrap();
+        let head = read_head(&fake, (&listed("7", "g").snapshot).into())
+            .await
+            .unwrap();
         assert_eq!(head.head, None);
         assert!(
             head.unread
@@ -521,13 +554,13 @@ mod tests {
             .failing("2", true)
             .failing("3", false);
         assert!(
-            read_head(&fake, listed("2", "b").snapshot)
+            read_head(&fake, (&listed("2", "b").snapshot).into())
                 .await
                 .unwrap_err()
                 .retryable()
         );
         assert!(
-            !read_head(&fake, listed("3", "c").snapshot)
+            !read_head(&fake, (&listed("3", "c").snapshot).into())
                 .await
                 .unwrap_err()
                 .retryable()

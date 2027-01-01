@@ -9,7 +9,7 @@ use repoplane_flow::activities::{
     ScanFailed, ScanSlice, ScanStart, SyncFailed, Todo,
 };
 use repoplane_proto::id::{HeadRefreshId, ReconcileId, ScanId, SyncId};
-use repoplane_proto::inventory::{HeadTarget, RepoSnapshot, SyncHeads, UnseenRepo};
+use repoplane_proto::inventory::{HeadTarget, SyncHeads, UnseenRepo};
 use repoplane_store::{Store, StoreError};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -177,7 +177,7 @@ impl ControlActivities {
         self: Arc<Self>,
         _ctx: ActivityContext,
         input: ScanSlice,
-    ) -> Result<Vec<RepoSnapshot>, ActivityError> {
+    ) -> Result<Vec<HeadTarget>, ActivityError> {
         self.store.scan_targets(&input).await.map_err(failure)
     }
 

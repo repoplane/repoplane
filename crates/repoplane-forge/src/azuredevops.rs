@@ -22,7 +22,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use http::{HeaderMap, Response};
 use repoplane_proto::ForgeKind;
-use repoplane_proto::inventory::RepoSnapshot;
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -216,13 +216,13 @@ impl Lister for AzureDevops {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
-        let remotes = repos.iter().map(|r| self.remote(&r.snapshot)).collect();
+    async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<crate::Head, ForgeError>> {
+        let remotes = repos.iter().map(|r| self.remote(r)).collect();
         git::heads(FORGE, remotes, &self.git).await
     }
 
-    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
+    async fn tree(&self, repo: &HeadTarget) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git)).await
     }
 
     /// `GET {org}/_apis/git/repositories/{id}`: a repository id is unique across the
@@ -315,7 +315,7 @@ impl AzureDevops {
     /// `{base}/{org}/{project}/_git/{repo}`, from the configured base and the repository's
     /// full name, never from a URL the forge sent. A disabled repository refuses every read, so
     /// it is not asked: its HEAD is unreadable, which is not the "none" of an empty repository.
-    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
+    fn remote(&self, s: &HeadTarget) -> Result<git::Remote, ForgeError> {
         if s.archived {
             return Err(ForgeError::Unreadable {
                 forge: FORGE,
@@ -573,24 +573,26 @@ mod tests {
         let a = ado(ScriptedTransport::new(|_| panic!("no request expected")));
         let mut s = listed(Some("main"), false).snapshot;
         s.full_name = "org/my project/a b".into();
-        let r = a.remote(&s).unwrap();
+        let r = a.remote(&(&s).into()).unwrap();
         assert_eq!(
             r.url.as_str(),
             "https://dev.azure.com/org/my%20project/_git/a%20b"
         );
         assert_eq!(r.branch.as_deref(), Some("main"));
         let disabled = a
-            .remote(&listed(Some("main"), true).snapshot)
+            .remote(&(&listed(Some("main"), true).snapshot).into())
             .err()
             .expect("a disabled repository is refused");
         assert!(disabled.refuses_the_repository(), "{disabled}");
         assert!(!disabled.retryable(), "{disabled}");
         assert!(
-            a.remote(&listed(None, true).snapshot).is_err(),
+            a.remote(&(&listed(None, true).snapshot).into()).is_err(),
             "disabled, empty or not"
         );
         assert_eq!(
-            a.remote(&listed(None, false).snapshot).unwrap().branch,
+            a.remote(&(&listed(None, false).snapshot).into())
+                .unwrap()
+                .branch,
             None,
             "empty as listed: asked all the same"
         );

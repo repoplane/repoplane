@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use repoplane_proto::api::Connection;
 use repoplane_proto::id::{ConnectionId, RuleId, RuleVersionId, ScanId};
-use repoplane_proto::inventory::{RepoSnapshot, UnreadKind};
+use repoplane_proto::inventory::{HeadTarget, UnreadKind};
 use repoplane_proto::rule::Rule;
 use repoplane_proto::scan::work::{
     Evaluated, PlanScan, RecordScan, ScanCheck, ScanSlice, ScanStart, Todo,
@@ -19,7 +19,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::repos::{SelectorArgs, selector_condition, unselected_reason};
-use crate::runs::{LOCK_HEADS, SNAPSHOT_COLUMNS, SnapshotRow, Target, write_head};
+use crate::runs::{HeadTargetRow, LOCK_HEADS, TARGET_COLUMNS, Target, write_head};
 use crate::{Result, Store, StoreError, parse_status};
 
 #[derive(sqlx::FromRow)]
@@ -319,13 +319,13 @@ impl Store {
     /// One slice of the scan's repositories: by repository id among those frozen with the scan,
     /// so a slice asked again is the same slice. Of those, the ones still active with a locator
     /// are returned; the others stay unchecked.
-    pub async fn scan_targets(&self, s: &ScanSlice) -> Result<Vec<RepoSnapshot>> {
-        let rows: Vec<SnapshotRow> = sqlx::query_as(&format!(
+    pub async fn scan_targets(&self, s: &ScanSlice) -> Result<Vec<HeadTarget>> {
+        let rows: Vec<HeadTargetRow> = sqlx::query_as(&format!(
             "with slice as (
                  select distinct repository_id from scan_targets where scan_id = $1
                  order by repository_id offset $2 limit $3
              )
-             select {SNAPSHOT_COLUMNS}
+             select {TARGET_COLUMNS}
              from slice join repositories r on r.id = slice.repository_id
              where r.status = 'active' and r.locator <> ''
              order by r.id"
@@ -335,7 +335,7 @@ impl Store {
         .bind(i64::from(s.limit))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(RepoSnapshot::from).collect())
+        Ok(rows.into_iter().map(HeadTarget::from).collect())
     }
 
     /// Records what each target's HEAD read found, reuses the results its revision already

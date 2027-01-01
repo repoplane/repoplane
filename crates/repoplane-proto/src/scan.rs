@@ -112,16 +112,31 @@ pub mod reason {
     pub const EVALUATOR_UNSUPPORTED: &str = "evaluator_unsupported";
 }
 
-/// The most characters of evidence a verdict carries, path or reason: a verdict is evidence,
-/// never content, and a scan's payloads are bounded by its verdicts' size.
+/// The most bytes of evidence, as JSON, that a verdict's path or reason, or an unread HEAD's
+/// reason, carries: evidence, never content, so a slice's payloads are bounded by it, whatever
+/// the script or the escapes.
 pub const MAX_EVIDENCE: usize = 1000;
 
-/// `s` cut to [`MAX_EVIDENCE`] characters.
+/// `s` cut on a character to at most [`MAX_EVIDENCE`] bytes as JSON (inside its quotes).
 pub fn evidence(mut s: String) -> String {
-    if let Some((i, _)) = s.char_indices().nth(MAX_EVIDENCE) {
+    let mut used = 0;
+    let cut = s.char_indices().find_map(|(i, c)| {
+        used += json_len(c);
+        (used > MAX_EVIDENCE).then_some(i)
+    });
+    if let Some(i) = cut {
         s.truncate(i);
     }
     s
+}
+
+/// What `c` weighs inside a JSON string, escaped as serde_json escapes it.
+fn json_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
 }
 
 impl Verdict {
@@ -426,6 +441,17 @@ mod tests {
 
     fn glob_match(pattern: &str, path: &str) -> bool {
         Glob::new(pattern).matches(path)
+    }
+
+    #[test]
+    fn evidence_is_bounded_in_json_bytes() {
+        for c in ["u", "é", "€", "𝄞", "\"", "\\", "\n", "\u{1}"] {
+            let s = evidence(c.repeat(2 * MAX_EVIDENCE));
+            let json = serde_json::to_string(&s).unwrap().len() - 2;
+            assert!(json <= MAX_EVIDENCE, "{c:?}: {json}");
+            assert!(json > MAX_EVIDENCE - 6, "{c:?}: cut too short, {json}");
+        }
+        assert_eq!(evidence("short".into()), "short");
     }
 
     #[test]

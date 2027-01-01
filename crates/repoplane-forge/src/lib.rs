@@ -20,7 +20,7 @@ pub mod token;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use repoplane_proto::inventory::{ConnectionSpec, RepoSnapshot};
+use repoplane_proto::inventory::{ConnectionSpec, HeadTarget, RepoSnapshot};
 use repoplane_proto::{Caps, ForgeKind};
 use tokio_util::sync::CancellationToken;
 
@@ -29,8 +29,8 @@ pub use git::{Head, Tree};
 pub use http::{ReqwestTransport, ScriptedTransport, Transport};
 pub use token::Token;
 
-/// One repository as a listing found it. Its `locator` is what `heads` needs to find it again:
-/// an API path, a project id, opaque outside the adapter that made it.
+/// One repository as a listing found it. The reads (`heads`, `tree`) take only its
+/// [`HeadTarget`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
     pub snapshot: RepoSnapshot,
@@ -65,11 +65,11 @@ pub trait Lister: Send + Sync {
     /// [`Head`]: the branch's commit, an empty repository, a branch no longer there, or no
     /// repository at all; an error is what could not be told (a disabled Azure DevOps
     /// repository is [`ForgeError::Unreadable`]).
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Head, ForgeError>>;
+    async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<Head, ForgeError>>;
 
     /// The tree at the tip of the repository's default branch, fetched over git: what a file
     /// check reads. A repository that names no default branch is the empty tree.
-    async fn tree(&self, repo: &Listed) -> Result<Tree, ForgeError>;
+    async fn tree(&self, repo: &HeadTarget) -> Result<Tree, ForgeError>;
 
     /// Looks one repository up by the forge's own id, outside the listing. `None` when the
     /// forge says it is gone, or it now belongs to another organisation.
@@ -233,10 +233,10 @@ mod tests {
         async fn page(&self, cursor: Option<&str>) -> Result<Page, ForgeError> {
             Ok(self.0.iter().find(|(c, _)| *c == cursor).unwrap().1.clone())
         }
-        async fn heads(&self, _: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
+        async fn heads(&self, _: &[HeadTarget]) -> Vec<Result<crate::Head, ForgeError>> {
             Vec::new()
         }
-        async fn tree(&self, _: &Listed) -> Result<crate::Tree, ForgeError> {
+        async fn tree(&self, _: &HeadTarget) -> Result<crate::Tree, ForgeError> {
             Ok(crate::Tree::Empty)
         }
         async fn get(&self, _: &str) -> Result<Option<Listed>, ForgeError> {

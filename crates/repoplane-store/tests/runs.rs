@@ -178,10 +178,7 @@ async fn reconcile(store: &Store, c: &Connection, repos: &[RepoSnapshot]) {
 async fn refresh(store: &Store, c: &Connection, filter: Selector) -> (HeadRefreshId, Vec<String>) {
     let r = store.request_head_refresh(c, &filter).await.unwrap();
     let targets = started_refresh(store, r.id).await;
-    (
-        r.id,
-        targets.into_iter().map(|t| t.repo.external_id).collect(),
-    )
+    (r.id, targets.into_iter().map(|t| t.external_id).collect())
 }
 
 /// Starts a refresh and reads its targets as its slices would, two at a time: every one once,
@@ -224,7 +221,7 @@ async fn repositories_without_a_locator_are_not_refreshed(store: &Store) {
     assert_eq!(
         targets
             .iter()
-            .map(|t| t.repo.external_id.as_str())
+            .map(|t| t.external_id.as_str())
             .collect::<Vec<_>>(),
         ["b"]
     );
@@ -1080,7 +1077,7 @@ async fn a_sync_reads_the_heads_its_selector_chooses(store: &Store) {
     store.finish_reconcile(r.id).await.unwrap();
     let heads = store.sync_heads(sync.id).await.unwrap();
     let targets = started_refresh(store, heads.refresh).await;
-    let mut read: Vec<_> = targets.into_iter().map(|t| t.repo.external_id).collect();
+    let mut read: Vec<_> = targets.into_iter().map(|t| t.external_id).collect();
     read.sort();
     assert_eq!(read, ["node-api", "node-new"]);
     let h = store.sync(sync.id).await.unwrap().head_refresh.unwrap();
@@ -1359,7 +1356,7 @@ async fn a_rule_batch_is_all_or_nothing(store: &Store) {
 struct Plan {
     force: bool,
     checks: Vec<repoplane_proto::scan::work::ScanCheck>,
-    targets: Vec<RepoSnapshot>,
+    targets: Vec<HeadTarget>,
 }
 
 async fn started(store: &Store, scan: repoplane_proto::id::ScanId) -> Plan {

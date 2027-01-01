@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::HeaderMap;
 use repoplane_proto::ForgeKind;
-use repoplane_proto::inventory::RepoSnapshot;
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -165,13 +165,13 @@ impl Lister for Forgejo {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
-        let remotes = repos.iter().map(|r| self.remote(&r.snapshot)).collect();
+    async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<crate::Head, ForgeError>> {
+        let remotes = repos.iter().map(|r| self.remote(r)).collect();
         git::heads(FORGE, remotes, &self.git).await
     }
 
-    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
+    async fn tree(&self, repo: &HeadTarget) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git)).await
     }
 
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than
@@ -191,7 +191,7 @@ impl Lister for Forgejo {
 impl Forgejo {
     /// `{base}/{owner}/{repo}.git`, built from the configured base, never from a URL the forge
     /// sent: the credential only ever goes to the host the connection names.
-    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
+    fn remote(&self, s: &HeadTarget) -> Result<git::Remote, ForgeError> {
         let (owner, name) = s
             .full_name
             .split_once('/')
@@ -347,12 +347,12 @@ mod tests {
         }
         .into_listed()
         .snapshot;
-        let r = f.remote(&s).unwrap();
+        let r = f.remote(&(&s).into()).unwrap();
         assert_eq!(r.url.as_str(), "http://f/acme/my%20repo.git");
         assert_eq!(r.branch.as_deref(), Some("main"));
         s.empty = true;
         assert_eq!(
-            f.remote(&s).unwrap().branch.as_deref(),
+            f.remote(&(&s).into()).unwrap().branch.as_deref(),
             Some("main"),
             "empty as listed: asked all the same"
         );
