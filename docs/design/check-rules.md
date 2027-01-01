@@ -326,8 +326,9 @@ Where the first slice differs from the text above, and why:
 - **Payloads are bounded by size, not counts alone.** Slices read their own repositories
   (none holds the whole scan), and are sized by their history (at most 250 repositories, fewer
   as the checks grow), each repository only what the reads need; verdicts are recorded in
-  batches of at most 512 KiB; a check is at most 4 KiB as JSON; evidence and unread reasons at most 1,000 bytes as JSON; a fetch that could not
-  be made is one verdict for every check, said once.
+  batches of at most 512 KiB; a check is at most 4 KiB as JSON; evidence and unread reasons
+  at most 1,000 bytes as JSON, marked `…` where cut (a path keeps its end, the file it names);
+  a fetch that could not be made is one verdict for every check, said once.
 - **Not yet:** a fetch has a timeout (120 s, then `error: fetch_timeout`) but no byte budget,
   since a file check reads no blob.
 
