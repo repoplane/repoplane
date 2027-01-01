@@ -72,11 +72,10 @@ jobs:
           echo "BIN=target/$TARGET/release" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.93
         if: runner.os == 'macOS'
-        with:
-          targets: ${{ matrix.target }}
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
+          rustup target add "$TARGET" # to the toolchain rust-toolchain.toml picks
           cargo build --release --locked --target "$TARGET" \
             -p repoplane-api -p repoplane-worker -p repoplane-cli
           echo "BIN=target/$TARGET/release" >> "$GITHUB_ENV"
