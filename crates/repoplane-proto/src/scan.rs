@@ -117,17 +117,41 @@ pub mod reason {
 /// the script or the escapes.
 pub const MAX_EVIDENCE: usize = 1000;
 
-/// `s` cut on a character to at most [`MAX_EVIDENCE`] bytes as JSON (inside its quotes).
-pub fn evidence(mut s: String) -> String {
-    let mut used = 0;
-    let cut = s.char_indices().find_map(|(i, c)| {
+/// What marks evidence as cut: where the text left out was.
+const CUT: char = '…';
+
+/// `s` at most [`MAX_EVIDENCE`] bytes as JSON (inside its quotes), its start kept: cut on a
+/// character, and ending in `…` when it was.
+pub fn evidence(s: String) -> String {
+    match cut_at(s.char_indices(), &s) {
+        Some(i) => format!("{}{CUT}", &s[..i]),
+        None => s,
+    }
+}
+
+/// A path at most [`MAX_EVIDENCE`] bytes as JSON, its end kept, the file it names: starting
+/// with `…` when it was cut.
+pub fn path_evidence(s: String) -> String {
+    // Walking from the end, a cut at a character keeps what follows it.
+    let from_end = s.char_indices().rev().map(|(i, c)| (i + c.len_utf8(), c));
+    match cut_at(from_end, &s) {
+        Some(i) => format!("{CUT}{}", &s[i..]),
+        None => s,
+    }
+}
+
+/// Where to cut `s`, walking its characters from one end, each with the byte index a cut at it
+/// falls on: at the first that, with the mark, would pass [`MAX_EVIDENCE`]; `None` when the
+/// whole of it fits.
+fn cut_at(mut chars: impl Iterator<Item = (usize, char)>, s: &str) -> Option<usize> {
+    if s.chars().map(json_len).sum::<usize>() <= MAX_EVIDENCE {
+        return None;
+    }
+    let mut used = CUT.len_utf8();
+    chars.find_map(|(i, c)| {
         used += json_len(c);
         (used > MAX_EVIDENCE).then_some(i)
-    });
-    if let Some(i) = cut {
-        s.truncate(i);
-    }
-    s
+    })
 }
 
 /// What `c` weighs inside a JSON string, escaped as serde_json escapes it.
@@ -140,12 +164,13 @@ fn json_len(c: char) -> usize {
 }
 
 impl Verdict {
-    /// The verdict with its reason and path cut to [`MAX_EVIDENCE`] characters.
+    /// The verdict with its reason and path cut to [`MAX_EVIDENCE`] bytes as JSON, the path
+    /// keeping the file it names.
     pub fn bounded(self) -> Self {
         Verdict {
             outcome: self.outcome,
             reason: self.reason.map(evidence),
-            path: self.path.map(evidence),
+            path: self.path.map(path_evidence),
         }
     }
 }
@@ -444,14 +469,39 @@ mod tests {
     }
 
     #[test]
-    fn evidence_is_bounded_in_json_bytes() {
+    fn evidence_is_bounded_in_json_bytes_and_says_it_was_cut() {
+        let json = |s: &str| serde_json::to_string(s).unwrap().len() - 2;
         for c in ["u", "é", "€", "𝄞", "\"", "\\", "\n", "\u{1}"] {
-            let s = evidence(c.repeat(2 * MAX_EVIDENCE));
-            let json = serde_json::to_string(&s).unwrap().len() - 2;
-            assert!(json <= MAX_EVIDENCE, "{c:?}: {json}");
-            assert!(json > MAX_EVIDENCE - 6, "{c:?}: cut too short, {json}");
+            let long = format!("start{}end", c.repeat(2 * MAX_EVIDENCE));
+            let head = evidence(long.clone());
+            assert!(json(&head) <= MAX_EVIDENCE, "{c:?}: {}", json(&head));
+            assert!(json(&head) > MAX_EVIDENCE - 9, "{c:?}: cut too short");
+            assert!(head.starts_with("start") && head.ends_with('…'), "{c:?}");
+            let tail = path_evidence(long);
+            assert!(json(&tail) <= MAX_EVIDENCE, "{c:?}: {}", json(&tail));
+            assert!(json(&tail) > MAX_EVIDENCE - 9, "{c:?}: cut too short");
+            assert!(tail.starts_with('…') && tail.ends_with("end"), "{c:?}");
         }
+        // Exactly at the budget: kept whole, no mark.
+        let full = "é".repeat(MAX_EVIDENCE / 2);
+        assert_eq!(evidence(full.clone()), full);
+        assert_eq!(path_evidence(full.clone()), full);
         assert_eq!(evidence("short".into()), "short");
+    }
+
+    /// A path past the budget still names its file: what `absent` found is the file, never
+    /// the directory above it.
+    #[test]
+    fn a_long_path_keeps_its_file() {
+        let path = format!("{}/.env", "dossier-é/".repeat(100));
+        let v = Verdict {
+            outcome: Outcome::Fail,
+            reason: None,
+            path: Some(path),
+        }
+        .bounded();
+        let p = v.path.unwrap();
+        assert!(p.starts_with('…') && p.ends_with("/.env"), "{p}");
     }
 
     #[test]
