@@ -86,34 +86,23 @@ pub(crate) async fn write_head(
 }
 
 #[derive(sqlx::FromRow)]
-pub(crate) struct SnapshotRow {
+pub(crate) struct HeadTargetRow {
     external_id: String,
     full_name: String,
-    name: String,
     default_branch: Option<String>,
     archived: bool,
-    topics: Option<Vec<String>>,
-    empty: bool,
-    web_url: Option<String>,
-    locator: String,
 }
 
-/// The columns of a [`SnapshotRow`], of `repositories r`.
-pub(crate) const SNAPSHOT_COLUMNS: &str = "r.external_id, r.full_name, r.name, r.default_branch,
-    r.archived, r.topics, r.empty, r.web_url, r.locator";
+/// The columns of a [`HeadTargetRow`], of `repositories r`.
+pub(crate) const TARGET_COLUMNS: &str = "r.external_id, r.full_name, r.default_branch, r.archived";
 
-impl From<SnapshotRow> for RepoSnapshot {
-    fn from(t: SnapshotRow) -> Self {
-        RepoSnapshot {
+impl From<HeadTargetRow> for HeadTarget {
+    fn from(t: HeadTargetRow) -> Self {
+        HeadTarget {
             external_id: t.external_id,
             full_name: t.full_name,
-            name: t.name,
             default_branch: t.default_branch,
             archived: t.archived,
-            topics: t.topics,
-            empty: t.empty,
-            web_url: t.web_url,
-            locator: t.locator,
         }
     }
 }
@@ -342,31 +331,35 @@ impl Store {
         u32::try_from(n).map_err(|_| StoreError::Invalid(format!("head refresh {refresh}: {n}")))
     }
 
-    /// One slice of the refresh's targets: by repository id among those frozen with the
-    /// refresh, so a slice asked again is the same slice. Of those, the ones still active with a
-    /// locator are returned, as the inventory holds them now: a repository gone inaccessible
-    /// since the refresh was requested, or one with no locator yet, is not read.
+    /// One slice of the refresh's targets: a range of the array frozen with the refresh (in
+    /// repository id order), read as it is, so a slice asked again is the same slice and no
+    /// slice sorts the whole set. Of those, the ones still active with a locator are returned,
+    /// as the inventory holds them now: a repository gone inaccessible since the refresh was
+    /// requested, or one with no locator yet, is not read, and shifts no other slice.
     pub async fn refresh_targets(&self, s: &RefreshSlice) -> Result<Vec<HeadTarget>> {
-        let rows: Vec<SnapshotRow> = sqlx::query_as(&format!(
+        let rows: Vec<HeadTargetRow> = sqlx::query_as(&format!(
             "with slice as (
-                 select t.id from head_refreshes h cross join unnest(h.targets) as t(id)
-                 where h.id = $1
-                 order by t.id offset $2 limit $3
+                 -- Postgres arrays count from 1.
+                 select unnest(h.targets[$2 + 1 : $2 + $3]) as id
+                 from head_refreshes h where h.id = $1
              )
-             select {SNAPSHOT_COLUMNS}
+             select {TARGET_COLUMNS}
              from slice join repositories r on r.id = slice.id
              where r.status = 'active' and r.locator <> ''
              order by r.id"
         ))
         .bind(s.refresh.uuid())
-        .bind(i64::from(s.offset))
-        .bind(i64::from(s.limit))
+        .bind(
+            i32::try_from(s.offset)
+                .map_err(|_| StoreError::Invalid(format!("offset {}", s.offset)))?,
+        )
+        .bind(
+            i32::try_from(s.limit)
+                .map_err(|_| StoreError::Invalid(format!("limit {}", s.limit)))?,
+        )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| HeadTarget { repo: r.into() })
-            .collect())
+        Ok(rows.into_iter().map(HeadTarget::from).collect())
     }
 
     /// Records HEADs a refresh read, and returns how many changed.

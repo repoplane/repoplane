@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use repoplane_forge::{ForgeError, Head, Listed, Lister, Page, Tree};
 use repoplane_proto::ForgeKind;
-use repoplane_proto::inventory::RepoSnapshot;
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot};
 
 pub struct Fake {
     repos: HashMap<String, Listed>,
@@ -103,21 +103,19 @@ impl Lister for Fake {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<Head, ForgeError>> {
+    async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<Head, ForgeError>> {
         self.asked
             .lock()
             .unwrap()
             .push(format!("heads {}", repos.len()));
         repos
             .iter()
-            .map(|r| match self.failing.get(&r.snapshot.external_id) {
-                _ if self.unreadable.contains(&r.snapshot.external_id) => {
-                    Err(ForgeError::Unreadable {
-                        forge: "fake",
-                        message: format!("{} is disabled", r.snapshot.full_name),
-                    })
-                }
-                _ if self.forbidden.contains(&r.snapshot.external_id) => Err(ForgeError::Status {
+            .map(|r| match self.failing.get(&r.external_id) {
+                _ if self.unreadable.contains(&r.external_id) => Err(ForgeError::Unreadable {
+                    forge: "fake",
+                    message: format!("{} is disabled", r.full_name),
+                }),
+                _ if self.forbidden.contains(&r.external_id) => Err(ForgeError::Status {
                     forge: "fake",
                     class: repoplane_forge::Class::Forbidden,
                     status: 403,
@@ -134,15 +132,15 @@ impl Lister for Fake {
                 Some(false) => Err(ForgeError::Config("the token was refused".into())),
                 None => Ok(self
                     .answers
-                    .get(&r.snapshot.external_id)
+                    .get(&r.external_id)
                     .cloned()
                     .unwrap_or_else(|| Head::At("a".repeat(40)))),
             })
             .collect()
     }
 
-    async fn tree(&self, repo: &Listed) -> Result<Tree, ForgeError> {
-        let id = &repo.snapshot.external_id;
+    async fn tree(&self, repo: &HeadTarget) -> Result<Tree, ForgeError> {
+        let id = &repo.external_id;
         self.asked.lock().unwrap().push(format!("tree {id}"));
         if self.forbidden.contains(id) {
             return Err(ForgeError::Status {

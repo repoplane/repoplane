@@ -95,8 +95,8 @@ Campaigns will need all of this: waiting for merges, waves, pausing.
 | Workflow | Steps |
 |---|---|
 | `ReconcileWorkflow` (`sync --no-heads`, and a sync's first step) | `start_reconcile` → `list_page` for the first page → `record_page`. If that page said how many pages there are, every other page is scheduled at once; otherwise they are walked one by one. Pages are recorded one after another either way. Then `unseen` → `LookupsWorkflow` children of at most 1,000 ids, all at once, each looking up every id at once and recording the ones still there → `finish_reconcile`, which marks the rest inaccessible. Marking happens only after the whole listing and the lookups succeeded (ADR 0005). |
-| `RefreshHeadsWorkflow` (a sync's second step, or `POST /v1/connections/{c}/head-refreshes`) | Started only when there are targets: a refresh with none is recorded succeeded when it is requested. `start_refresh` (targets fixed at request; returns how many) → `ReadHeadsWorkflow` children of at most 500 targets, all at once, each: `refresh_targets` (its repositories, by offset in the frozen set, as the inventory holds them now) → one `read_head` per target at once → `record_heads` (target-scoped, branch-guarded, each target counted once) → `finish_refresh`. No payload holds every target |
-| `ScanWorkflow` (`check`, or `POST /v1/connections/{c}/scans`) | Started only when a rule selected something: the rules' versions and each rule's targets are frozen when the scan is requested. `start_scan` (the checks, and how many repositories) → `ScanSliceWorkflow` children, all at once, each: `scan_targets` (its repositories, by offset in the frozen set) → `read_head` per repository at once → `plan_scan` (records each observation as a refresh does, reuses the results its revision already has) → `evaluate` per repository left (a depth-1 fetch and `ls-tree`, on the worker; verdicts and evidence only) → `record_scan`, in batches of at most 512 KiB → `finish_scan`. A slice is sized so its history stays under 16 MiB: at most 500 repositories, fewer as the checks grow (each check at most 4 KiB, each verdict's evidence at most 1,000 characters); no payload holds every target, nor a rule list per target |
+| `RefreshHeadsWorkflow` (a sync's second step, or `POST /v1/connections/{c}/head-refreshes`) | Started only when there are targets: a refresh with none is recorded succeeded when it is requested. `start_refresh` (targets fixed at request; returns how many) → `ReadHeadsWorkflow` children of at most 250 targets, all at once, each: `refresh_targets` (its repositories, by offset in the frozen set, as the inventory holds them now: only what the reads need, id, full name, default branch, disabled) → one `read_head` per target at once → `record_heads` (target-scoped, branch-guarded, each target counted once) → `finish_refresh`. No payload holds every target |
+| `ScanWorkflow` (`check`, or `POST /v1/connections/{c}/scans`) | Started only when a rule selected something: the rules' versions and each rule's targets are frozen when the scan is requested. `start_scan` (the checks, and how many repositories) → `ScanSliceWorkflow` children, all at once, each: `scan_targets` (its repositories, by offset in the frozen set) → `read_head` per repository at once → `plan_scan` (records each observation as a refresh does, reuses the results its revision already has) → `evaluate` per repository left (a depth-1 fetch and `ls-tree`, on the worker; verdicts and evidence only) → `record_scan`, in batches of at most 512 KiB → `finish_scan`. A slice is sized so its history stays under 16 MiB: at most 250 repositories, fewer as the checks grow (each check at most 4 KiB, each verdict's evidence at most 1,000 bytes as JSON); no payload holds every target, nor a rule list per target |
 | `SyncWorkflow` (`sync`) | `start_sync` → `ReconcileWorkflow` → `sync_heads` → `RefreshHeadsWorkflow` (when there is a HEAD to read) → `finish_sync`. The API checks the optional selector and stores it with the sync before starting it; `sync_heads` requests the refresh once, choosing from the inventory the reconcile just recorded (every active repository without a selector). Each child runs under its own run id. A failing step fails the sync with the step's reason (ADR 0013). |
 
 Workflows size no batches for speed. They schedule every page, lookup and HEAD read at once,
@@ -106,7 +106,8 @@ retried on its own, so one repository the forge could not answer for is retried 
 
 Temporal refuses more than 2,000 pending activities per workflow, so lookups and HEAD reads go
 to child workflows of at most 1,000 each (ADR 0013); a head refresh's and a scan's, of at most
-500, since each reads its own repositories in one payload of at most 2 MiB. This was measured: 2,139 HEAD reads
+250, since each reads its own repositories in one payload under 2 MiB even at the forges' largest
+(a GitLab path 20 groups deep is 5 KiB). This was measured: 2,139 HEAD reads
 scheduled in one workflow stalled it. A child's history is about 4,000 events per 1,000
 repositories, well under Temporal's 51,200.
 
@@ -296,6 +297,31 @@ is refused over `http://` unless the address is loopback, such as a TLS-terminat
     and completes once a worker returns, the call being given up on its heartbeat.
   - A fifth adds a connection to a host the worker holds no token for: the run fails at once,
     naming the host.
+
+## Upgrading
+
+Workflows are not versioned yet: a change to a workflow's steps, or to the inputs of its
+activities, is made in place. Temporal replays a run's recorded history through the code of the
+`repoplane-api` that picks the run up, so a run started by the previous version and still in
+flight after the upgrade cannot go on: its workflow task fails on every attempt
+(nondeterminism).
+
+- **Before:** let runs finish. A run lasts seconds to minutes; the Temporal UI, or
+  `temporal workflow list --query 'ExecutionStatus="Running"'`, shows any in flight.
+- **During:** replace `repoplane-api` and `repoplane-worker` together, and never run two versions
+  of either side by side: a rolling update hands runs to both codes, and an old worker cannot
+  read a new activity's input.
+- **After, if a run was caught:** nothing to do by hand. Reading it (`run show`, `--wait`, or a
+  reconcile requested while it holds the connection) has the API ask Temporal about it; once
+  its task has failed 5 times in a row the API terminates it and records it failed, saying
+  why. Request it again: the new run is the new code's.
+
+A change that breaks replay shows in `make unit`: the recorded histories
+(`crates/repoplane-flow/tests/histories`) no longer replay. Re-recording them is the decision to
+break runs in flight, and the PR says so. Before an install whose runs must survive an upgrade
+(Hybrid first, where workers are upgraded by the customer, on their own schedule), workflow
+changes go through Temporal's versioning (`patched`, or worker versioning), and histories of the
+previous release are kept and replayed rather than replaced.
 
 ## Known gaps
 

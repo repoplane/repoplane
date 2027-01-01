@@ -41,9 +41,14 @@ use crate::{
 /// stay under, not a speed setting.
 const SLICE: usize = 1_000;
 
-/// The most repositories in a head refresh's or a scan's slice: their snapshots, as large as
-/// forges make them, are one payload (the slice's targets), under Temporal's 2 MiB.
-const TARGETS: u32 = 500;
+/// The most repositories in a head refresh's or a scan's slice: their targets, and their HEADs,
+/// are one payload each, under Temporal's 2 MiB at the forges' largest (a GitLab path nested
+/// 20 deep, 255 characters a segment, is 5 KiB).
+const TARGETS: u32 = 250;
+
+/// The most one target and its HEAD weigh as JSON, at the forges' largest: what a slice's
+/// history counts per repository before its checks.
+const TARGET_BYTES: usize = 10 * 1024;
 
 /// A forge call. Its HTTP layer already waits out rate limits for up to ten minutes per
 /// request, so an attempt may take that long; between attempts Temporal backs off. A failure the
@@ -662,15 +667,15 @@ async fn scan(ctx: &mut WorkflowContext<ScanWorkflow>, input: &ScanInput) -> Res
 const SLICE_HISTORY: usize = 16 * 1024 * 1024;
 
 /// The most a verdict weighs as JSON: its evidence, path and reason, at most
-/// [`MAX_EVIDENCE`] characters each, and its outcome.
+/// [`MAX_EVIDENCE`] bytes each as JSON, and its outcome.
 const VERDICT_BYTES: usize = 2 * MAX_EVIDENCE + 100;
 
 /// Repositories per scan slice: [`TARGETS`] while the checks are few and small, fewer as
 /// they grow, so a slice's history stays within [`SLICE_HISTORY`] whatever the rules. A
-/// repository costs its snapshot and HEAD (2 KiB at most), its checks sent to the worker,
+/// repository costs its target and HEAD ([`TARGET_BYTES`]), its checks sent to the worker,
 /// and each verdict twice: evaluated, then recorded.
 fn scan_slice_size(checks: &[ScanCheck]) -> u32 {
-    let per_repository: usize = 2048
+    let per_repository: usize = TARGET_BYTES
         + checks
             .iter()
             .map(|c| serde_json::to_vec(c).map_or(0, |b| b.len()) + 2 * VERDICT_BYTES)
@@ -729,21 +734,21 @@ async fn scan_slice(
     let targets = ctx
         .execute_activity(Control::scan_targets, input.slice.clone(), control())
         .await?;
-    let reads = join_all(targets.iter().map(|repo| {
+    let reads = join_all(targets.iter().map(|target| {
         ctx.execute_activity(
             Forge::read_head,
             ReadHead {
                 connection: c.clone(),
-                target: repoplane_proto::inventory::HeadTarget { repo: repo.clone() },
+                target: target.clone(),
             },
             forge(c),
         )
     }))
     .await;
     let mut observations = Vec::with_capacity(reads.len());
-    for (repo, read) in targets.iter().zip(reads) {
+    for (target, read) in targets.iter().zip(reads) {
         observations.push(Observation {
-            external_id: repo.external_id.clone(),
+            external_id: target.external_id.clone(),
             head: read?,
         });
     }
@@ -764,7 +769,7 @@ async fn scan_slice(
             Forge::evaluate,
             Evaluate {
                 connection: c.clone(),
-                repo: targets[todo.target as usize].clone(),
+                target: targets[todo.target as usize].clone(),
                 observed: todo.revision.clone(),
                 checks: todo
                     .rules
@@ -807,7 +812,7 @@ mod tests {
     };
 
     /// Temporal refuses a payload over 2 MiB. A head refresh's slice reads its targets and
-    /// records their HEADs in one payload each, under it whatever the repositories. Whatever
+    /// records their HEADs in one payload each, under it at the forges' largest. Whatever
     /// the rule count (up to
     /// [`repoplane_proto::scan::MAX_RULES`]), each check as large as applying allows, every
     /// verdict a failure with its evidence as long as it is kept, and every unread reason
@@ -819,7 +824,7 @@ mod tests {
         use crate::activities::{Evaluated, ScanCheck, Todo};
         use repoplane_proto::forge::ForgeKind;
         use repoplane_proto::id::{ConnectionId, RuleVersionId, ScanId};
-        use repoplane_proto::inventory::{HeadTarget, ObservedHead, RepoSnapshot, UnreadKind};
+        use repoplane_proto::inventory::{HeadTarget, ObservedHead, UnreadKind};
         use repoplane_proto::rule::{Check, FileCheck};
         use repoplane_proto::scan::{MAX_RULES, Outcome, Verdict};
 
@@ -871,12 +876,7 @@ mod tests {
                 ..checks[0].clone()
             })
             .collect();
-        assert!(
-            scan_slice_size(&typical) >= 300,
-            "ten typical rules: {}",
-            scan_slice_size(&typical)
-        );
-        assert_eq!(scan_slice_size(&typical[..1]), TARGETS);
+        assert_eq!(scan_slice_size(&typical), TARGETS, "ten typical rules");
         let input = ScanSliceInput {
             connection: connection.clone(),
             force: false,
@@ -889,30 +889,24 @@ mod tests {
         };
         assert!(size(&input) < LIMIT, "slice input {}", size(&input));
 
-        let repo = |k: u32| RepoSnapshot {
-            external_id: format!("{k:020}"),
-            full_name: format!("{}/{}", "o".repeat(100), "n".repeat(100)),
-            name: "n".repeat(100),
-            default_branch: Some("b".repeat(250)),
+        // The forges' largest, in the widest characters they allow: a GitLab path 20 groups
+        // deep of 255 characters each (ASCII only), a branch of 250 four-byte characters.
+        let branch = "𝄞".repeat(250);
+        let target = |k: u32| HeadTarget {
+            external_id: format!("{k:040}"),
+            full_name: vec!["p".repeat(255); 21].join("/"),
+            default_branch: Some(branch.clone()),
             archived: false,
-            topics: Some(
-                (0..20)
-                    .map(|t| format!("{t:02}{}", "t".repeat(48)))
-                    .collect(),
-            ),
-            empty: false,
-            web_url: Some(format!("https://{}", "w".repeat(300))),
-            locator: "l".repeat(300),
         };
-        // The fullest slice: as many repositories as one rule allows.
-        let targets: Vec<RepoSnapshot> = (0..TARGETS).map(repo).collect();
+        // The fullest slice.
+        let targets: Vec<HeadTarget> = (0..TARGETS).map(target).collect();
         assert!(size(&targets) < LIMIT, "targets {}", size(&targets));
 
         let unread = |k: u32| ObservedHead {
             external_id: format!("{k:020}"),
-            branch: Some("b".repeat(250)),
+            branch: Some(branch.clone()),
             head: None,
-            unread: Some(repoplane_proto::scan::evidence("u".repeat(10_000))),
+            unread: Some(repoplane_proto::scan::evidence("\u{1}".repeat(10_000))),
             unread_kind: UnreadKind::Refused,
             read_at: None,
         };
@@ -928,10 +922,13 @@ mod tests {
                 .collect(),
         };
         assert!(size(&plan) < LIMIT, "plan input {}", size(&plan));
+        assert!(
+            size(&target(0)) + size(&unread(0)) <= TARGET_BYTES,
+            "a target and its HEAD {}",
+            size(&target(0)) + size(&unread(0))
+        );
 
-        // A head refresh's slice: its targets, and every HEAD it records, all unread.
-        let heads: Vec<HeadTarget> = (0..TARGETS).map(|k| HeadTarget { repo: repo(k) }).collect();
-        assert!(size(&heads) < LIMIT, "refresh targets {}", size(&heads));
+        // A head refresh's slice: its targets (above), and every HEAD it records, all unread.
         let record = RecordHeads {
             refresh: repoplane_proto::id::HeadRefreshId::new(),
             heads: (0..TARGETS).map(unread).collect(),
@@ -948,7 +945,7 @@ mod tests {
 
         let evaluate = Evaluate {
             connection,
-            repo: repo(0),
+            target: target(0),
             observed: "c".repeat(40),
             checks: checks
                 .iter()

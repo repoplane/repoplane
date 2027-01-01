@@ -72,7 +72,7 @@ pub struct ReadHead {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evaluate {
     pub connection: ConnectionSpec,
-    pub repo: RepoSnapshot,
+    pub target: HeadTarget,
     pub observed: String,
     /// The rule index each check is for, and the check.
     pub checks: Vec<(u16, ScanCheck)>,
@@ -240,7 +240,7 @@ impl Control {
 
     /// One slice of the scan's repositories, the same however often asked.
     #[activity]
-    pub fn scan_targets(input: ScanSlice) -> Result<Vec<RepoSnapshot>, ActivityError> {
+    pub fn scan_targets(input: ScanSlice) -> Result<Vec<HeadTarget>, ActivityError> {
         unimplemented!()
     }
 

@@ -36,7 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let repos = list_all(l.as_ref()).await?;
     let listed_in = started.elapsed();
-    let heads = l.heads(&repos).await;
+    let targets: Vec<_> = repos.iter().map(|r| (&r.snapshot).into()).collect();
+    let heads = l.heads(&targets).await;
     let mut ids = HashSet::new();
     for (r, h) in repos.iter().zip(heads) {
         let s = &r.snapshot;

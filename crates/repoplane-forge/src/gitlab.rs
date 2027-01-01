@@ -18,7 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::HeaderMap;
 use repoplane_proto::ForgeKind;
-use repoplane_proto::inventory::RepoSnapshot;
+use repoplane_proto::inventory::{HeadTarget, RepoSnapshot};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -228,13 +228,13 @@ impl Lister for Gitlab {
         })
     }
 
-    async fn heads(&self, repos: &[Listed]) -> Vec<Result<crate::Head, ForgeError>> {
-        let remotes = repos.iter().map(|r| self.remote(&r.snapshot)).collect();
+    async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<crate::Head, ForgeError>> {
+        let remotes = repos.iter().map(|r| self.remote(r)).collect();
         git::heads(FORGE, remotes, &self.git).await
     }
 
-    async fn tree(&self, repo: &Listed) -> Result<crate::Tree, ForgeError> {
-        git::fetch_tree(FORGE, &self.remote(&repo.snapshot)?, Some(&self.git)).await
+    async fn tree(&self, repo: &HeadTarget) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git)).await
     }
 
     /// `GET /projects/{id}`: by id, so a rename or a move between subgroups is followed. A
@@ -258,7 +258,7 @@ impl Lister for Gitlab {
 impl Gitlab {
     /// `{base}/{group}/{subgroups…}/{project}.git`, from the project's full path and the
     /// configured base, never from a URL the forge sent.
-    fn remote(&self, s: &RepoSnapshot) -> Result<git::Remote, ForgeError> {
+    fn remote(&self, s: &HeadTarget) -> Result<git::Remote, ForgeError> {
         let mut segments: Vec<String> = s.full_name.split('/').map(str::to_string).collect();
         let last = segments
             .pop()
@@ -473,12 +473,16 @@ mod tests {
             "acme",
         );
         let p: Project = serde_json::from_value(project(1, "acme/platform/core/api")).unwrap();
-        let r = g.remote(&p.into_listed().snapshot).unwrap();
+        let r = g.remote(&(&p.into_listed().snapshot).into()).unwrap();
         assert_eq!(r.url.as_str(), "http://g/acme/platform/core/api.git");
         assert_eq!(r.branch.as_deref(), Some("main"));
-        let empty = g.remote(&listed("2", Some("main"), true).snapshot).unwrap();
+        let empty = g
+            .remote(&(&listed("2", Some("main"), true).snapshot).into())
+            .unwrap();
         assert_eq!(empty.branch.as_deref(), Some("main"));
-        let unnamed = g.remote(&listed("3", None, false).snapshot).unwrap();
+        let unnamed = g
+            .remote(&(&listed("3", None, false).snapshot).into())
+            .unwrap();
         assert_eq!(unnamed.branch, None);
     }
 

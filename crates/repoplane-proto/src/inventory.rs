@@ -45,10 +45,26 @@ pub struct RefreshSlice {
     pub limit: u32,
 }
 
-/// One repository whose HEAD a refresh reads, as the inventory holds it.
+/// One repository a slice reads, its HEAD or its tree: only what the forge reads need (the
+/// remote is built from the full name, a disabled Azure DevOps repository is not asked), so a
+/// slice of them stays a small payload whatever else the inventory holds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HeadTarget {
-    pub repo: RepoSnapshot,
+    pub external_id: String,
+    pub full_name: String,
+    pub default_branch: Option<String>,
+    pub archived: bool,
+}
+
+impl From<&RepoSnapshot> for HeadTarget {
+    fn from(r: &RepoSnapshot) -> Self {
+        HeadTarget {
+            external_id: r.external_id.clone(),
+            full_name: r.full_name.clone(),
+            default_branch: r.default_branch.clone(),
+            archived: r.archived,
+        }
+    }
 }
 
 /// Why a HEAD was not read. Every kind leaves it unread, the HEAD recorded before kept, and the
