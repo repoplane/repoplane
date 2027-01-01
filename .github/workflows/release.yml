@@ -160,6 +160,7 @@ jobs:
     permissions:
       contents: write
     env:
+      VERSION: ${{ needs.version.outputs.version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
@@ -171,7 +172,9 @@ jobs:
           merge-multiple: true
           path: out
       - run: |
-          cp quickstart/compose.yaml out/compose.yaml
+          # The release's compose.yaml starts this release's images, the CLI's version.
+          sed 's/REPOPLANE_VERSION:-latest}/REPOPLANE_VERSION:-'"$VERSION"'}/' quickstart/compose.yaml > out/compose.yaml
+          [ "$(grep -c "REPOPLANE_VERSION:-$VERSION}" out/compose.yaml)" = 2 ]
           (cd out && sha256sum -- *.tar.gz compose.yaml > SHA256SUMS)
           flags=(--generate-notes --verify-tag)
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)

@@ -11,7 +11,7 @@
 # The API is on 127.0.0.1:8080, the CLI's default; the Temporal UI on http://localhost:8233.
 # Without REPOPLANE_TOKEN or FORGE_TOKEN, the api or the worker keeps restarting, and its log
 # (`docker compose logs api worker`) names the variable. REPOPLANE_VERSION picks the images
-# (default: the latest release); the CLI must be the same version.
+# (default: the release this file comes from); the CLI must be the same version.
 # For GitLab, Azure DevOps or Forgejo, set FORGE_HOST (gitlab.com, dev.azure.com, your host).
 
 x-api: &api
