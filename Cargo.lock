@@ -2988,7 +2988,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "repoplane-api"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-cli"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-e2e"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3056,7 +3056,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-flow"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "repoplane-proto",
  "serde",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-forge"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-proto"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-store"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "repoplane-worker"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
