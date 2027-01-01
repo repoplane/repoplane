@@ -7,7 +7,8 @@
 //!   REPOPLANE_RECORD_HISTORIES=1 make e2e
 
 use repoplane_flow::{
-    LookupsWorkflow, ReadHeadsWorkflow, ReconcileWorkflow, RefreshHeadsWorkflow, SyncWorkflow,
+    LookupsWorkflow, ReadHeadsWorkflow, ReconcileWorkflow, RefreshHeadsWorkflow, ScanSliceWorkflow,
+    ScanWorkflow, SyncWorkflow,
 };
 use temporalio_client::WorkflowHistory;
 use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
@@ -33,6 +34,10 @@ async fn recorded_histories_replay() {
             .register_workflow::<ReadHeadsWorkflow>()
             .unwrap()
             .register_workflow::<SyncWorkflow>()
+            .unwrap()
+            .register_workflow::<ScanWorkflow>()
+            .unwrap()
+            .register_workflow::<ScanSliceWorkflow>()
             .unwrap()
             .build(),
     )

@@ -303,8 +303,8 @@ is refused over `http://` unless the address is loopback, such as a TLS-terminat
 Workflows are not versioned yet: a change to a workflow's steps, or to the inputs of its
 activities, is made in place. Temporal replays a run's recorded history through the code of the
 `repoplane-api` that picks the run up, so a run started by the previous version and still in
-flight after the upgrade cannot go on: its workflow task fails on every attempt
-(nondeterminism).
+flight after the upgrade may not go on: if the change alters the steps it already took, its
+workflow task fails on every attempt (nondeterminism).
 
 - **Before:** let runs finish. A run lasts seconds to minutes; the Temporal UI, or
   `temporal workflow list --query 'ExecutionStatus="Running"'`, shows any in flight.
