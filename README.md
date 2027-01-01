@@ -262,27 +262,47 @@ rules are in [`docs/architecture.md`](docs/architecture.md), and the decisions i
 
 ## Try it
 
-Needs Rust 1.93+ and Docker.
+Needs Docker. [`quickstart/compose.yaml`](quickstart/compose.yaml) starts Temporal's dev server,
+Postgres, the API and a worker from the release images; the CLI comes from the release archive for
+your platform (see [Install](#install)). Each release's `compose.yaml` starts that release's
+images; `releases/latest` is the latest release that is not a pre-release.
 
 ```sh
-make up build                  # Postgres :5432, Temporal :7233 (UI :8233), Forgejo :3000; the three binaries
-export REPOPLANE_DATABASE_URL=postgres://repoplane:repoplane-not-a-secret@127.0.0.1:5432/repoplane
+curl -LO https://github.com/repoplane/repoplane/releases/latest/download/compose.yaml
 export REPOPLANE_TOKEN=dev-token   # the API accepts it, the CLI sends it
+export FORGE_TOKEN=…               # the worker's token for github.com (FORGE_HOST for another forge)
+docker compose up -d --wait
 
-target/debug/repoplane-api migrate
-target/debug/repoplane-api serve &
-FORGEJO_TOKEN=… target/debug/repoplane-worker --token localhost=FORGEJO_TOKEN &
-
-target/debug/repoplane connection add forgejo --name lab --org <your-org> \
-  --base-url http://localhost:3000
-target/debug/repoplane sync lab
-target/debug/repoplane repo list
-target/debug/repoplane status
+repoplane connection add github --name gh --org <your-org>
+repoplane sync gh
+repoplane repo list
+repoplane status
 ```
+
+It is for trying: Temporal keeps its state in memory. `docker compose down -v` removes it all.
 
 Each run is visible in the Temporal UI at <http://localhost:8233>, its workflow id being the run's
 id (`rec_…`, `hrf_…`, `syn_…`). A head refresh with nothing to read (its selector chose no
 repository) is recorded succeeded at once and starts no workflow; `run show` still shows it.
+
+## Install
+
+Each [release](https://github.com/repoplane/repoplane/releases) has, for Linux (x86_64,
+aarch64; static) and macOS (aarch64, x86_64), an archive of the three binaries
+(`repoplane-<version>-<target>.tar.gz`), checked by `SHA256SUMS`:
+
+```sh
+curl -LO https://github.com/repoplane/repoplane/releases/download/v0.0.1-beta.1/repoplane-0.0.1-beta.1-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/repoplane/repoplane/releases/download/v0.0.1-beta.1/SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS
+tar xzf repoplane-0.0.1-beta.1-aarch64-apple-darwin.tar.gz
+```
+
+To self-host, run the API and the worker from the archive or from their images,
+`ghcr.io/repoplane/repoplane-api` (entrypoint `repoplane-api`, `serve` by default; `migrate` before
+a new version serves) and `ghcr.io/repoplane/repoplane-worker` (with `git`), each tagged with its
+version. They need Postgres and a Temporal cluster or Temporal Cloud; their configuration is in
+[`examples/`](examples). The CLI and the API must be the same version.
 
 ## Secrets are named, never written
 
@@ -302,6 +322,22 @@ make db         # the run steps against a real Postgres (Docker)
 make e2e        # end-to-end on a local Forgejo (Docker)
 make e2e SANDBOX=gh|gl|ado    # on a real sandbox: source ../fleets/.env first
 make e2e-all    # all four
+```
+
+To run it from source, with Postgres, Temporal and a Forgejo in Docker:
+
+```sh
+make up build                  # Postgres :5432, Temporal :7233 (UI :8233), Forgejo :3000; the three binaries
+export REPOPLANE_DATABASE_URL=postgres://repoplane:repoplane-not-a-secret@127.0.0.1:5432/repoplane
+export REPOPLANE_TOKEN=dev-token
+
+target/debug/repoplane-api migrate
+target/debug/repoplane-api serve &
+FORGEJO_TOKEN=… target/debug/repoplane-worker --token localhost=FORGEJO_TOKEN &
+
+target/debug/repoplane connection add forgejo --name lab --org <your-org> \
+  --base-url http://localhost:3000
+target/debug/repoplane sync lab
 ```
 
 The end-to-end suite runs the real binaries, with Postgres and a Temporal dev server in

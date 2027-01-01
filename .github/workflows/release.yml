@@ -1,0 +1,182 @@
+name: Release
+
+# A tag vX.Y.Z (the workspace version) publishes a release: an archive of the three binaries per
+# platform, their SHA256SUMS, the quickstart compose.yaml, and the api and worker images on
+# ghcr.io. A tag with a `-` (v0.2.0-rc.1) is a pre-release, and does not move `latest`.
+# Run by hand, or on a pull request that changes the release, it builds everything and publishes
+# nothing: a dry run.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, release/**, quickstart/**, .dockerignore]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PUBLISH: ${{ github.event_name == 'push' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: v
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME is not v$version, the workspace version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: static binaries, built in Alpine (musl) on a runner of each architecture.
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, arch: amd64 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, arch: arm64 }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build (Linux, in Alpine)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e "CARGO_TARGET_DIR=/src/target/$TARGET" \
+            rust:1.93-alpine sh -c 'apk add -q musl-dev && cargo build --release --locked \
+              -p repoplane-api -p repoplane-worker -p repoplane-cli'
+          sudo chown -R "$(id -u)" target
+          echo "BIN=target/$TARGET/release" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.93
+        if: runner.os == 'macOS'
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add "$TARGET" # to the toolchain rust-toolchain.toml picks
+          cargo build --release --locked --target "$TARGET" \
+            -p repoplane-api -p repoplane-worker -p repoplane-cli
+          echo "BIN=target/$TARGET/release" >> "$GITHUB_ENV"
+      - name: Each binary is this version
+        run: |
+          for b in repoplane repoplane-api repoplane-worker; do
+            file "$BIN/$b"
+            case "$TARGET" in x86_64-apple-darwin) continue ;; esac # no Rosetta promised
+            got=$("$BIN/$b" --version)
+            [ "$got" = "$b $VERSION" ] || { echo "::error::$got, not $b $VERSION"; exit 1; }
+          done
+      - name: Package
+        run: |
+          name="repoplane-$VERSION-$TARGET"
+          mkdir "$name"
+          cp "$BIN/repoplane" "$BIN/repoplane-api" "$BIN/repoplane-worker" LICENSE NOTICE README.md "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.target }}
+          path: repoplane-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+      # The images are built from the Linux binaries, one directory per architecture.
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch
+        with:
+          name: image-${{ matrix.arch }}
+          path: |
+            ${{ env.BIN }}/repoplane-api
+            ${{ env.BIN }}/repoplane-worker
+          if-no-files-found: error
+
+  images:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-*
+          path: dist
+      - run: |
+          for a in amd64 arm64; do mv "dist/image-$a" "dist/$a"; done
+          chmod +x dist/*/*
+      - uses: docker/setup-qemu-action@v4 # the worker image runs `apk add` for arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build, and push on a tag
+        run: |
+          for image in api worker; do
+            repo="ghcr.io/${GITHUB_REPOSITORY_OWNER}/repoplane-$image"
+            tags=(-t "$repo:$VERSION")
+            [ "$PRERELEASE" = true ] || tags+=(-t "$repo:latest")
+            out=--output=type=image,push=$PUBLISH
+            docker buildx build -f release/Dockerfile --target "$image" \
+              --platform linux/amd64,linux/arm64 "${tags[@]}" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" \
+              "$out" .
+          done
+
+  release:
+    needs: [version, build, images]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: out
+      - run: |
+          # The release's compose.yaml starts this release's images, the CLI's version.
+          sed 's/REPOPLANE_VERSION:-latest}/REPOPLANE_VERSION:-'"$VERSION"'}/' quickstart/compose.yaml > out/compose.yaml
+          [ "$(grep -c "REPOPLANE_VERSION:-$VERSION}" out/compose.yaml)" = 2 ]
+          (cd out && sha256sum -- *.tar.gz compose.yaml > SHA256SUMS)
+          flags=(--generate-notes --verify-tag)
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" out/*
+        env:
+          GH_TOKEN: ${{ github.token }}

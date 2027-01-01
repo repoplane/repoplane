@@ -1,0 +1,89 @@
+# Try repoplane: Temporal's dev server, Postgres, the API and a worker, from the release images.
+# For trying only: Temporal keeps its state in memory, and the passwords below are not secrets.
+#
+#   export REPOPLANE_TOKEN=dev-token        # the API accepts it, the CLI sends it
+#   export FORGE_TOKEN=<a forge token>      # the worker's; FORGE_HOST says where it may be sent
+#   docker compose up -d --wait
+#   repoplane connection add github --name gh --org <your-org>
+#   repoplane sync gh
+#   repoplane repo list
+#
+# The API is on 127.0.0.1:8080, the CLI's default; the Temporal UI on http://localhost:8233.
+# Without REPOPLANE_TOKEN or FORGE_TOKEN, the api or the worker keeps restarting, and its log
+# (`docker compose logs api worker`) names the variable. REPOPLANE_VERSION picks the images
+# (default: the release this file comes from); the CLI must be the same version.
+# For GitLab, Azure DevOps or Forgejo, set FORGE_HOST (gitlab.com, dev.azure.com, your host).
+
+x-api: &api
+  image: ghcr.io/repoplane/repoplane-api:${REPOPLANE_VERSION:-latest}
+  command: ["--config", "/etc/repoplane/repoplane-api.yaml", "serve"]
+  configs:
+    - source: api
+      target: /etc/repoplane/repoplane-api.yaml
+  environment:
+    REPOPLANE_DATABASE_URL: postgres://repoplane:repoplane-not-a-secret@postgres:5432/repoplane
+    REPOPLANE_TOKEN: ${REPOPLANE_TOKEN:-}
+
+services:
+  temporal:
+    # The Temporal CLI's dev server (CLI 1.9.1), as in the repository's compose.yaml.
+    image: temporalio/temporal@sha256:ad4c82c97bd12b417d1ea942610dbcd511afb250c4d5ed26c694009533df447e
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--ui-ip", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:8233:8233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+      interval: 2s
+      retries: 30
+
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: repoplane
+      POSTGRES_PASSWORD: repoplane-not-a-secret
+      POSTGRES_DB: repoplane
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "repoplane"]
+      interval: 1s
+      retries: 30
+
+  # Schema migrations are a deployment step, never done by `serve`.
+  migrate:
+    <<: *api
+    command: ["--config", "/etc/repoplane/repoplane-api.yaml", "migrate"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *api
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      temporal: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  worker:
+    image: ghcr.io/repoplane/repoplane-worker:${REPOPLANE_VERSION:-latest}
+    command:
+      - --temporal-address
+      - http://temporal:7233
+      - --token
+      - ${FORGE_HOST:-github.com}=FORGE_TOKEN
+    environment:
+      FORGE_TOKEN: ${FORGE_TOKEN:-}
+    depends_on:
+      temporal: { condition: service_healthy }
+    restart: unless-stopped
+
+configs:
+  api:
+    content: |
+      listen: 0.0.0.0:8080
+      temporal:
+        address: http://temporal:7233
+
+volumes:
+  postgres:
