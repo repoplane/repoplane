@@ -331,16 +331,17 @@ impl Store {
         u32::try_from(n).map_err(|_| StoreError::Invalid(format!("head refresh {refresh}: {n}")))
     }
 
-    /// One slice of the refresh's targets: by repository id among those frozen with the
-    /// refresh, so a slice asked again is the same slice. Of those, the ones still active with a
-    /// locator are returned, as the inventory holds them now: a repository gone inaccessible
-    /// since the refresh was requested, or one with no locator yet, is not read.
+    /// One slice of the refresh's targets: a range of the array frozen with the refresh (in
+    /// repository id order), read as it is, so a slice asked again is the same slice and no
+    /// slice sorts the whole set. Of those, the ones still active with a locator are returned,
+    /// as the inventory holds them now: a repository gone inaccessible since the refresh was
+    /// requested, or one with no locator yet, is not read, and shifts no other slice.
     pub async fn refresh_targets(&self, s: &RefreshSlice) -> Result<Vec<HeadTarget>> {
         let rows: Vec<HeadTargetRow> = sqlx::query_as(&format!(
             "with slice as (
-                 select t.id from head_refreshes h cross join unnest(h.targets) as t(id)
-                 where h.id = $1
-                 order by t.id offset $2 limit $3
+                 -- Postgres arrays count from 1.
+                 select unnest(h.targets[$2 + 1 : $2 + $3]) as id
+                 from head_refreshes h where h.id = $1
              )
              select {TARGET_COLUMNS}
              from slice join repositories r on r.id = slice.id
@@ -348,8 +349,14 @@ impl Store {
              order by r.id"
         ))
         .bind(s.refresh.uuid())
-        .bind(i64::from(s.offset))
-        .bind(i64::from(s.limit))
+        .bind(
+            i32::try_from(s.offset)
+                .map_err(|_| StoreError::Invalid(format!("offset {}", s.offset)))?,
+        )
+        .bind(
+            i32::try_from(s.limit)
+                .map_err(|_| StoreError::Invalid(format!("limit {}", s.limit)))?,
+        )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(HeadTarget::from).collect())

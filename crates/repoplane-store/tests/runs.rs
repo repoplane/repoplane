@@ -28,6 +28,7 @@ async fn runs() {
     }
     let (_pg, store) = start().await;
     repositories_without_a_locator_are_not_refreshed(&store).await;
+    slices_keep_their_targets_while_the_inventory_changes(&store).await;
     a_head_read_from_a_branch_no_longer_default_is_dropped(&store).await;
     a_repeated_record_counts_each_target_once(&store).await;
     heads_outside_the_targets_are_ignored(&store).await;
@@ -196,7 +197,68 @@ async fn started_refresh(store: &Store, refresh: HeadRefreshId) -> Vec<HeadTarge
         assert_eq!(store.refresh_targets(&slice).await.unwrap(), read);
         targets.extend(read);
     }
+    let past = RefreshSlice {
+        refresh,
+        offset: n,
+        limit: 2,
+    };
+    assert!(store.refresh_targets(&past).await.unwrap().is_empty());
+    let ids: std::collections::HashSet<_> = targets.iter().map(|t| &t.external_id).collect();
+    assert_eq!(ids.len(), targets.len(), "a target in two slices");
     targets
+}
+
+/// A slice is a range of the targets frozen with the refresh: a repository renamed, or gone
+/// inaccessible, after the first slice was read shifts none of the others.
+async fn slices_keep_their_targets_while_the_inventory_changes(store: &Store) {
+    let c = connection(store, "q-slices").await;
+    let names = ["a", "b", "c", "d", "e"];
+    let repos: Vec<_> = names.iter().map(|n| repo(n, "main", &[])).collect();
+    reconcile(store, &c, &repos).await;
+    let r = store
+        .request_head_refresh(&c, &Selector::default())
+        .await
+        .unwrap();
+    assert_eq!(store.start_refresh(r.id).await.unwrap(), 5);
+    let slice = |offset| RefreshSlice {
+        refresh: r.id,
+        offset,
+        limit: 2,
+    };
+    let first = store.refresh_targets(&slice(0)).await.unwrap();
+    assert_eq!(first.len(), 2);
+    // In id order, the first slice's targets lead; an early one now gone, the rest renamed.
+    sqlx::query(
+        "update repositories set status = 'inaccessible'
+         where connection_id = $1 and external_id = $2",
+    )
+    .bind(c.id.uuid())
+    .bind(&first[0].external_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "update repositories set full_name = 'o/' || md5(full_name) where connection_id = $1",
+    )
+    .bind(c.id.uuid())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let mut rest = Vec::new();
+    for offset in [2, 4] {
+        rest.extend(store.refresh_targets(&slice(offset)).await.unwrap());
+    }
+    let mut seen: Vec<_> = first
+        .iter()
+        .chain(&rest)
+        .map(|t| t.external_id.clone())
+        .collect();
+    seen.sort();
+    assert_eq!(seen, names, "every target in exactly one slice");
+    assert!(
+        rest.iter().all(|t| t.full_name.starts_with("o/")),
+        "read as it is now"
+    );
 }
 
 /// Rows recorded before migration 0002 have no locator until a reconcile writes one; a refresh

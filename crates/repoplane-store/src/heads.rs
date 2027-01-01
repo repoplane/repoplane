@@ -83,7 +83,7 @@ impl Store {
         let cond = selector_condition(2);
         let (targets, unselected, inventory_known): (Vec<Uuid>, i64, bool) =
             sqlx::query_as(&format!(
-                "select coalesce(array_agg(id order by full_name)
+                "select coalesce(array_agg(id order by id)
                                  -- Without a locator the worker cannot find a repository
                                  -- again; the next reconcile writes one (rows recorded before
                                  -- migration 0002 have none).
