@@ -17,6 +17,7 @@ use temporalio_workflow::common::protos::temporal::api::failure::v1::Failure;
 use temporalio_workflow::common::protos::temporal::api::failure::v1::failure::FailureInfo;
 use temporalio_workflow::{RetryPolicy, WorkflowTermination, join_all};
 
+use repoplane_proto::id::{RuleVersionId, ScanId};
 use repoplane_proto::inventory::ConnectionSpec;
 use repoplane_proto::scan::MAX_EVIDENCE;
 
@@ -682,8 +683,26 @@ fn scan_slice_size(checks: &[ScanCheck]) -> u32 {
     ((SLICE_HISTORY / per_repository) as u32).clamp(1, TARGETS)
 }
 
-/// The most one `record_scan` carries, as JSON: a quarter of Temporal's 2 MiB payload limit.
+/// The most one `record_scan` weighs, as JSON, its scan and rule versions included: a quarter
+/// of Temporal's 2 MiB payload limit.
 const RECORD_BYTES: usize = 512 * 1024;
+
+/// A slice's results as the `record_scan`s that carry them, each at most [`RECORD_BYTES`].
+fn records(scan: ScanId, checks: &[RuleVersionId], results: Vec<TargetResult>) -> Vec<RecordScan> {
+    let envelope = RecordScan {
+        scan,
+        checks: checks.to_vec(),
+        results: Vec::new(),
+    };
+    let room = RECORD_BYTES.saturating_sub(serde_json::to_vec(&envelope).map_or(0, |b| b.len()));
+    batches(results, room)
+        .into_iter()
+        .map(|results| RecordScan {
+            results,
+            ..envelope.clone()
+        })
+        .collect()
+}
 
 /// What one wave of evaluations sends Temporal: half of the 4 MB it takes in one message, as a
 /// workflow task's commands all go in one. Each evaluation carries its checks, so a slice with
@@ -803,17 +822,9 @@ async fn scan_slice(
             evaluated: evaluated?,
         });
     }
-    for batch in batches(results, RECORD_BYTES) {
-        ctx.execute_activity(
-            Control::record_scan,
-            RecordScan {
-                scan,
-                checks: versions.clone(),
-                results: batch,
-            },
-            control(),
-        )
-        .await?;
+    for record in records(scan, &versions, results) {
+        ctx.execute_activity(Control::record_scan, record, control())
+            .await?;
     }
     Ok(())
 }
@@ -837,7 +848,7 @@ mod tests {
     fn no_slice_payload_outgrows_temporal() {
         use crate::activities::{Evaluated, ScanCheck, Todo};
         use repoplane_proto::forge::ForgeKind;
-        use repoplane_proto::id::{ConnectionId, RuleVersionId, ScanId};
+        use repoplane_proto::id::ConnectionId;
         use repoplane_proto::inventory::{HeadTarget, ObservedHead, UnreadKind};
         use repoplane_proto::rule::{Check, FileCheck};
         use repoplane_proto::scan::{MAX_RULES, Outcome, Verdict};
@@ -1035,19 +1046,15 @@ mod tests {
             + size(&evaluate) * slice as usize;
         assert!(history <= SLICE_HISTORY, "a slice's history {history}");
         let ids: Vec<String> = results.iter().map(|r| r.external_id.clone()).collect();
-        let batches = batches(results, RECORD_BYTES);
-        assert!(batches.len() > 1);
-        for b in &batches {
-            let record = RecordScan {
-                scan,
-                checks: checks.iter().map(|c| c.version).collect(),
-                results: b.clone(),
-            };
-            assert!(size(&record) < LIMIT, "record {}", size(&record));
+        let versions: Vec<_> = checks.iter().map(|c| c.version).collect();
+        let records = records(scan, &versions, results);
+        assert!(records.len() > 1);
+        for r in &records {
+            assert!(size(r) <= RECORD_BYTES, "record {}", size(r));
         }
-        let kept: Vec<String> = batches
+        let kept: Vec<String> = records
             .into_iter()
-            .flatten()
+            .flat_map(|r| r.results)
             .map(|r| r.external_id)
             .collect();
         assert_eq!(kept, ids, "every result, in order");
