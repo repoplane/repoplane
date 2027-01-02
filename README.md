@@ -292,10 +292,10 @@ aarch64; static) and macOS (aarch64, x86_64), an archive of the three binaries
 (`repoplane-<version>-<target>.tar.gz`), checked by `SHA256SUMS`:
 
 ```sh
-curl -LO https://github.com/repoplane/repoplane/releases/download/v0.0.1-beta.1/repoplane-0.0.1-beta.1-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/repoplane/repoplane/releases/download/v0.0.1-beta.1/SHA256SUMS
+curl -LO https://github.com/repoplane/repoplane/releases/download/v0.0.1/repoplane-0.0.1-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/repoplane/repoplane/releases/download/v0.0.1/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS
-tar xzf repoplane-0.0.1-beta.1-aarch64-apple-darwin.tar.gz
+tar xzf repoplane-0.0.1-aarch64-apple-darwin.tar.gz
 ```
 
 To self-host, run the API and the worker from the archive or from their images,
