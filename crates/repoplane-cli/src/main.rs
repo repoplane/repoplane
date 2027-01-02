@@ -6,7 +6,7 @@ mod context;
 mod coverage;
 mod render;
 
-use std::io::Write as _;
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -427,15 +427,36 @@ async fn main() -> ExitCode {
 }
 
 fn print(out: Output, table: String, json: &impl serde::Serialize) -> anyhow::Result<()> {
-    let mut stdout = std::io::stdout().lock();
+    Ok(unread(write(
+        &mut std::io::stdout().lock(),
+        out,
+        &table,
+        json,
+    ))?)
+}
+
+fn write(
+    w: &mut impl Write,
+    out: Output,
+    table: &str,
+    json: &impl serde::Serialize,
+) -> std::io::Result<()> {
     match out {
-        Output::Table => stdout.write_all(table.as_bytes())?,
+        Output::Table => w.write_all(table.as_bytes()),
         Output::Json => {
-            serde_json::to_writer_pretty(&mut stdout, json)?;
-            stdout.write_all(b"\n")?;
+            serde_json::to_writer_pretty(&mut *w, json)?;
+            w.write_all(b"\n")
         }
     }
-    Ok(())
+}
+
+/// A reader that stopped reading (`repoplane repo list | head`) is not an error: the rest of
+/// the output is dropped, and the command exits as it would have.
+fn unread(written: std::io::Result<()>) -> std::io::Result<()> {
+    match written {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r,
+    }
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -1064,6 +1085,41 @@ fn exit(e: coverage::Exit) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+
+    /// Accepts `room` bytes, then behaves as a pipe whose reader has gone.
+    struct Closed {
+        room: usize,
+    }
+
+    impl Write for Closed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let n = buf.len().min(self.room);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_stops_reading_is_not_an_error() {
+        let rows: Vec<u32> = (0..10_000).collect();
+        let table = "row\n".repeat(10_000);
+        for out in [Output::Table, Output::Json] {
+            let written = write(&mut Closed { room: 16 }, out, &table, &rows);
+            assert_eq!(
+                written.as_ref().map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::BrokenPipe)
+            );
+            assert!(unread(written).is_ok());
+        }
+        let other = Err(std::io::Error::other("disk full"));
+        assert!(unread(other).is_err());
+    }
 
     /// A rules file is checked before anything is sent: a typo names its line, a rule that is
     /// not valid names the rule, and an empty file is refused, lest --prune delete every rule.
