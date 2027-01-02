@@ -14,7 +14,7 @@ use repoplane_forge::{ForgeError, Head, Lister, Transport, Tree};
 use repoplane_proto::inventory::{
     ConnectionSpec, HeadTarget, ObservedHead, RepoSnapshot, UnreadKind,
 };
-use repoplane_proto::rule::EVALUATOR_VERSION;
+use repoplane_proto::rule::{Check, EVALUATOR_VERSION};
 use repoplane_proto::scan::{EMPTY, Outcome, Verdict, reason};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -264,12 +264,27 @@ pub async fn evaluate(
         )
     };
     let branch = target.default_branch.clone().unwrap_or_default();
-    let (revision, entries) = if observed == EMPTY {
-        (EMPTY.to_string(), Vec::new())
+    // The files the config checks name: read from the tree, evaluated here, never sent on.
+    let mut read: Vec<String> = Vec::new();
+    for (_, c) in checks {
+        if let Check::Config(c) = &c.check {
+            for p in &c.config {
+                if !read.contains(p) {
+                    read.push(p.clone());
+                }
+            }
+        }
+    }
+    let (revision, entries, blobs) = if observed == EMPTY {
+        (EMPTY.to_string(), Vec::new(), Vec::new())
     } else {
-        match lister.tree(&target).await {
-            Ok(Tree::At { commit, entries }) => (commit, entries),
-            Ok(Tree::Empty) => (EMPTY.to_string(), Vec::new()),
+        match lister.tree(&target, &read).await {
+            Ok(Tree::At {
+                commit,
+                entries,
+                blobs,
+            }) => (commit, entries, blobs),
+            Ok(Tree::Empty) => (EMPTY.to_string(), Vec::new(), Vec::new()),
             Ok(Tree::MissingBranch) => {
                 let why = format!("the default branch {branch} is not on the forge");
                 return Ok(all(Outcome::MissingBranch, why));
@@ -294,7 +309,7 @@ pub async fn evaluate(
         .iter()
         .map(|(i, c)| {
             let v = if c.evaluator_version == EVALUATOR_VERSION {
-                repoplane_proto::scan::evaluate(&c.check, &entries)
+                repoplane_proto::scan::evaluate(&c.check, &entries, &blobs)
             } else {
                 Verdict {
                     outcome: Outcome::Error,
@@ -444,11 +459,22 @@ mod tests {
         ScanCheck {
             version: repoplane_proto::id::RuleVersionId::new(),
             evaluator_version,
-            check: repoplane_proto::rule::Check {
+            check: Check::File(repoplane_proto::rule::File {
                 file: repoplane_proto::rule::FileCheck::Exists,
                 path: vec![path.into()],
                 glob: None,
-            },
+            }),
+        }
+    }
+
+    fn config(check: &str) -> ScanCheck {
+        ScanCheck {
+            version: repoplane_proto::id::RuleVersionId::new(),
+            evaluator_version: EVALUATOR_VERSION,
+            check: serde_json::from_str::<Check>(check)
+                .unwrap()
+                .canonical()
+                .unwrap(),
         }
     }
 
@@ -462,7 +488,15 @@ mod tests {
                 "1",
                 Tree::At {
                     commit: "b".repeat(40),
-                    entries: vec!["README.md".into(), "src/lib.rs".into()],
+                    entries: vec![
+                        "README.md".into(),
+                        "src/lib.rs".into(),
+                        "app.properties".into(),
+                    ],
+                    blobs: vec![(
+                        "app.properties".into(),
+                        repoplane_proto::scan::Blob::Bytes(b"kafka.compaction=true\n".to_vec()),
+                    )],
                 },
             )
             .forbidden("3");
@@ -470,6 +504,12 @@ mod tests {
             (0, exists("README.md", EVALUATOR_VERSION)),
             (1, exists("CODEOWNERS", EVALUATOR_VERSION)),
             (2, exists("README.md", 1)),
+            (
+                3,
+                config(
+                    r#"{"config": ["app.yaml", "app.properties"], "at": "kafka.compaction", "equals": "true"}"#,
+                ),
+            ),
         ];
         let tree = |e: Evaluated| match e {
             Evaluated::Tree { revision, verdicts } => (revision, verdicts),
@@ -489,7 +529,13 @@ mod tests {
         let outcomes: Vec<_> = verdicts.iter().map(|(i, v)| (*i, v.outcome)).collect();
         assert_eq!(
             outcomes,
-            [(0, Outcome::Pass), (1, Outcome::Fail), (2, Outcome::Error)]
+            [
+                (0, Outcome::Pass),
+                (1, Outcome::Fail),
+                (2, Outcome::Error),
+                (3, Outcome::Pass)
+            ],
+            "{verdicts:?}"
         );
         assert_eq!(
             verdicts[2].1.reason.as_deref(),

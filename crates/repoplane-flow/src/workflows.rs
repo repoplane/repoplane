@@ -850,26 +850,27 @@ mod tests {
         use repoplane_proto::forge::ForgeKind;
         use repoplane_proto::id::ConnectionId;
         use repoplane_proto::inventory::{HeadTarget, ObservedHead, UnreadKind};
-        use repoplane_proto::rule::{Check, FileCheck};
+        use repoplane_proto::rule::{Check, File, FileCheck};
         use repoplane_proto::scan::{MAX_RULES, Outcome, Verdict};
 
         const LIMIT: usize = 2 * 1024 * 1024;
         let size = |v: &dyn erased::Json| v.json_len();
         // The largest check applying accepts: paths added until it refuses one more.
-        let mut check = Check {
+        let mut file = File {
             file: FileCheck::Exists,
             path: Vec::new(),
             glob: None,
         };
         loop {
-            let mut more = check.clone();
+            let mut more = file.clone();
             more.path
                 .push(format!("{:03}/{}", more.path.len(), "p".repeat(90)));
-            match more.canonical() {
-                Ok(c) => check = c,
+            match Check::File(more.clone()).canonical() {
+                Ok(_) => file = more,
                 Err(_) => break,
             }
         }
+        let check = Check::File(file);
         assert!(serde_json::to_vec(&check).unwrap().len() > 3_900);
         let checks: Vec<ScanCheck> = (0..MAX_RULES)
             .map(|_| ScanCheck {
@@ -893,11 +894,11 @@ mod tests {
         );
         let typical: Vec<ScanCheck> = (0..10)
             .map(|_| ScanCheck {
-                check: Check {
+                check: Check::File(File {
                     file: FileCheck::Exists,
                     path: vec!["CODEOWNERS".into(), ".github/CODEOWNERS".into()],
                     glob: None,
-                },
+                }),
                 ..checks[0].clone()
             })
             .collect();

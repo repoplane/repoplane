@@ -1130,7 +1130,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.len(), 2);
-        assert_eq!(ok[1].check.glob.as_deref(), Some("**/.env"));
+        assert!(
+            matches!(&ok[1].check, repoplane_proto::rule::Check::File(f) if f.glob.as_deref() == Some("**/.env"))
+        );
         let typo = parse_rules("- name: x\n  check: { file: exists, paths: a }\n")
             .unwrap_err()
             .to_string();

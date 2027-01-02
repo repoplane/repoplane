@@ -170,8 +170,8 @@ impl Lister for Forgejo {
         git::heads(FORGE, remotes, &self.git).await
     }
 
-    async fn tree(&self, repo: &HeadTarget) -> Result<crate::Tree, ForgeError> {
-        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git)).await
+    async fn tree(&self, repo: &HeadTarget, read: &[String]) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git), read).await
     }
 
     /// `GET /repositories/{id}`: by id, so a rename or a transfer is followed rather than

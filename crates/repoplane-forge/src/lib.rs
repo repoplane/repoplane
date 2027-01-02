@@ -67,9 +67,10 @@ pub trait Lister: Send + Sync {
     /// repository is [`ForgeError::Unreadable`]).
     async fn heads(&self, repos: &[HeadTarget]) -> Vec<Result<Head, ForgeError>>;
 
-    /// The tree at the tip of the repository's default branch, fetched over git: what a file
-    /// check reads. A repository that names no default branch is the empty tree.
-    async fn tree(&self, repo: &HeadTarget) -> Result<Tree, ForgeError>;
+    /// The tree at the tip of the repository's default branch, fetched over git: the paths a
+    /// file check reads, and the files in `read` a config check reads. A repository that names
+    /// no default branch is the empty tree.
+    async fn tree(&self, repo: &HeadTarget, read: &[String]) -> Result<Tree, ForgeError>;
 
     /// Looks one repository up by the forge's own id, outside the listing. `None` when the
     /// forge says it is gone, or it now belongs to another organisation.
@@ -236,7 +237,7 @@ mod tests {
         async fn heads(&self, _: &[HeadTarget]) -> Vec<Result<crate::Head, ForgeError>> {
             Vec::new()
         }
-        async fn tree(&self, _: &HeadTarget) -> Result<crate::Tree, ForgeError> {
+        async fn tree(&self, _: &HeadTarget, _: &[String]) -> Result<crate::Tree, ForgeError> {
             Ok(crate::Tree::Empty)
         }
         async fn get(&self, _: &str) -> Result<Option<Listed>, ForgeError> {

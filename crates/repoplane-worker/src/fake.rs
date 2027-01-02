@@ -139,7 +139,7 @@ impl Lister for Fake {
             .collect()
     }
 
-    async fn tree(&self, repo: &HeadTarget) -> Result<Tree, ForgeError> {
+    async fn tree(&self, repo: &HeadTarget, read: &[String]) -> Result<Tree, ForgeError> {
         let id = &repo.external_id;
         self.asked.lock().unwrap().push(format!("tree {id}"));
         if self.forbidden.contains(id) {
@@ -152,10 +152,27 @@ impl Lister for Fake {
                 body: "You are not allowed to download code from this project.".into(),
             });
         }
-        Ok(self.trees.get(id).cloned().unwrap_or_else(|| Tree::At {
+        let tree = self.trees.get(id).cloned().unwrap_or_else(|| Tree::At {
             commit: "a".repeat(40),
             entries: vec!["README.md".into()],
-        }))
+            blobs: Vec::new(),
+        });
+        // As git does: only the files asked for are read.
+        Ok(match tree {
+            Tree::At {
+                commit,
+                entries,
+                blobs,
+            } => Tree::At {
+                commit,
+                entries,
+                blobs: blobs
+                    .into_iter()
+                    .filter(|(p, _)| read.contains(p))
+                    .collect(),
+            },
+            other => other,
+        })
     }
 
     async fn get(&self, id: &str) -> Result<Option<Listed>, ForgeError> {

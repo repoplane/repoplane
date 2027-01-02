@@ -3098,9 +3098,12 @@ name = "repoplane-proto"
 version = "0.0.1"
 dependencies = [
  "chrono",
+ "regex",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "thiserror",
+ "toml",
  "uuid",
 ]
 

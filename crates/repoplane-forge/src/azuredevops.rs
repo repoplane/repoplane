@@ -221,8 +221,8 @@ impl Lister for AzureDevops {
         git::heads(FORGE, remotes, &self.git).await
     }
 
-    async fn tree(&self, repo: &HeadTarget) -> Result<crate::Tree, ForgeError> {
-        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git)).await
+    async fn tree(&self, repo: &HeadTarget, read: &[String]) -> Result<crate::Tree, ForgeError> {
+        git::fetch_tree(FORGE, &self.remote(repo)?, Some(&self.git), read).await
     }
 
     /// `GET {org}/_apis/git/repositories/{id}`: a repository id is unique across the

@@ -44,20 +44,28 @@ reviewed:
 - name: node-engine-22
   description: Starters declare a Node 22 engine (22, 22.x, ^22 or ~22.n).
   select: { name: "*-starter" }
-  check: { json: package.json, at: engines.node, matches: '^(\^|~)?22(\.|$)' }
+  check: { config: package.json, at: engines.node, matches: '^(\^|~)?22(\.|$)' }
+
+- name: kafka-compaction
+  description: Spring services compact their topics, whichever file configures them.
+  select: { topic: kafka }
+  check:
+    config: [src/main/resources/application.yaml, src/main/resources/application.properties]
+    at: spring.kafka.topic.compaction
+    equals: true
 
 - name: no-dotenv
   select: {}
   check: { file: absent, glob: "**/.env" }
 ```
 
-The checks, of which the first slice ships only the first row:
+The checks (the line check is not built yet):
 
 | Check | Passes when |
 |---|---|
 | `file: exists` / `file: absent` | one of `path` (or a file matching `glob`) is in the tree / none is |
+| `config: <files>, at: <key>` | the first of the files (JSON, YAML, TOML or `.properties`) that sets the key has it, `equals` a value, `matches` a regex; with `absent`, none sets it |
 | `content: matches` / `content: absent` | the file at `path` has / has no line matching a regex |
-| `json` / `yaml` / `toml` at a path | the value at `at` exists, equals `equals`, or matches `matches` |
 
 Version ranges (semver) are not a check; a later one if needed.
 
@@ -329,8 +337,28 @@ Where the first slice differs from the text above, and why:
   batches of at most 512 KiB; a check is at most 4 KiB as JSON; evidence and unread reasons
   at most 1,000 bytes as JSON, marked `…` where cut (a path keeps its end, the file it names);
   a fetch that could not be made is one verdict for every check, said once.
-- **Not yet:** a fetch has a timeout (120 s, then `error: fetch_timeout`) but no byte budget,
-  since a file check reads no blob.
+- **Config checks** (`config:`, one key for every format, rather than one key per format as
+  first written: one rule can then cover a Spring service whichever file it uses). The format is
+  the file's extension: `.json`, `.yaml`/`.yml` (the first document only: Spring's profile
+  documents after `---` are not read), `.toml`, `.properties` (as `java.util.Properties` reads
+  it: `=`, `:` or a blank, comments, continuation lines, escapes; a key set twice is the later
+  one). The files are looked at in the order written, which is kept (not sorted); one not in
+  the tree is skipped, and the first that sets the key decides. `at` is dot-separated, and at
+  each level of a map the longest run of segments that is a key there is taken, so
+  `spring.kafka.topic.compaction` is found nested, flat (`.properties`, or a dotted YAML key),
+  or between; a number indexes a list. `equals` and `matches` compare the value's text (a
+  string as it is, a number as written, `true`/`false`; `equals: true` in the rule is `"true"`);
+  `matches` is a search with Rust's `regex` (linear in the text; compiled under a size limit
+  when the rule is applied). Verdicts: `file_not_found`, `key_not_found`, `value_mismatch`,
+  `not_a_scalar` (a map, a list or null has no text), `key_found` (for `absent`). A file over
+  1 MiB, a symbolic link (not followed) or one that does not parse is an error
+  (`file_too_large`, `not_a_regular_file`, `parse_error`), naming the file, never the parser's
+  message, which can quote content. The evidence is the file that decided. The files are read
+  in the worker from the fetched tree (`git cat-file`) and evaluated there: no content leaves
+  it. The evaluator version stays 2: a file check means what it did, and its JSON (so its
+  digest) is unchanged.
+- **Not yet:** a fetch has a timeout (120 s, then `error: fetch_timeout`) but no byte budget
+  (a config check reads at most 1 MiB per file, after the fetch); the line check.
 
 ## Proposed first slice
 

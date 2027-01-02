@@ -12,7 +12,7 @@ use repoplane_proto::id::{ConnectionId, HeadRefreshId};
 use repoplane_proto::inventory::{
     HeadTarget, ObservedHead, RefreshSlice, RepoSnapshot, UnreadKind,
 };
-use repoplane_proto::rule::{ApplyRules, Change, RuleSpec};
+use repoplane_proto::rule::{ApplyRules, Change, Check, RuleSpec};
 use repoplane_proto::scan::work::{Evaluated, Observation, PlanScan, RecordScan, TargetResult};
 use repoplane_proto::scan::{CheckVerdict, Outcome, RequestScan, Scan, Verdict};
 use repoplane_store::{RepoFilter, Store, StoreError};
@@ -1510,7 +1510,11 @@ async fn concurrent_applies_each_report_what_they_wrote(store: &Store) {
     for t in tasks {
         if let Some((path, applied)) = t.await.unwrap() {
             assert_ne!(applied.change, Change::Deleted);
-            assert_eq!(applied.rule.check.path, [path]);
+            assert!(
+                matches!(&applied.rule.check, Check::File(f) if f.path == [path]),
+                "{:?}",
+                applied.rule.check
+            );
             assert!(
                 versions.insert(applied.rule.version),
                 "a version reported twice"
@@ -1614,7 +1618,7 @@ async fn a_scan_evaluates_once_per_revision(store: &Store) {
     let readme = plan
         .checks
         .iter()
-        .position(|k| k.check.path == ["README.md"])
+        .position(|k| matches!(&k.check, Check::File(f) if f.path == ["README.md"]))
         .unwrap() as u16;
     let results: Vec<TargetResult> = todos
         .iter()

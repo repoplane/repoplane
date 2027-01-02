@@ -126,7 +126,20 @@ the others are left alone unless `--prune`, and one rule that is not valid appli
   check: { file: exists, path: [CODEOWNERS, .github/CODEOWNERS] }
 - name: no-dotenv
   check: { file: absent, glob: "**/.env" }
+- name: kafka-compaction
+  select: { topic: kafka }
+  check:
+    config: [src/main/resources/application.yaml, src/main/resources/application.properties]
+    at: spring.kafka.topic.compaction
+    equals: true
 ```
+
+A `file` check asks whether one of `path`, or a file matching `glob`, is in the tree. A `config`
+check reads a key in a JSON, YAML, TOML or `.properties` file (by its extension): the files in
+the order written, the first that sets the key deciding, so a Spring service passes whichever
+file configures it. `at` finds the key nested or flat (`spring.kafka.topic.compaction` in YAML
+or in `.properties`); the key must exist, or `equals` a value, `matches` a regex, or with
+`absent: true` not be set. Values are compared as text (`true`, `3`, `info`).
 
 Every change to a rule records an immutable version; a rule applied as it is changes nothing.
 
@@ -144,13 +157,15 @@ codeowners   lab         partial   80        72    5     1      2           10  
 COVERAGE is what passed or failed over what the rule selected; COMPLIANT, what passed over
 that. A repository the forge would not let the scan read, whose default branch is gone, or
 whose branch moved while it ran is INCOMPLETE, whatever earlier scans found; ERROR is a check
-that could not run (a fetch that timed out) and is tried again next time. A rule whose selector
+that could not run (a fetch that timed out, a config file that does not parse or is over 1 MiB)
+and is tried again next time. A rule whose selector
 a connection cannot answer (a topic on Azure DevOps) is not refused, as a command's `--topic`
 is: it is counted, and leaves that rule incomplete. Exit codes are those of `sync`, and 4 under
 `--fail-on-violation` when a rule failed somewhere (a failed scan, 1, and a timeout, 3, come
 first). `repo list --rule codeowners` adds each repository's current VERDICT (pass, fail, error,
 `stale` once its HEAD or the rule has changed since, unchecked, or unread), and `--verdict fail`
-lists only those. A verdict carries evidence, never content: a reason code and a path.
+lists only those. A verdict carries evidence, never content: a reason code and a path (for a
+config check, the file that decided, never its value).
 
 **Selectors** choose repositories from the inventory, for `repo list` and `sync` (and later for
 check rules): `--topic node`, `--name '*-starter'` (the last path segment, `*` for any
