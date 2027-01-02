@@ -208,17 +208,31 @@ pub fn connection(c: &Connection) -> String {
     out
 }
 
-/// A rule's check in one line: `file exists: CODEOWNERS | .github/CODEOWNERS`.
+/// A rule's check in one line: `file exists: CODEOWNERS | .github/CODEOWNERS`, or `config
+/// application.yaml | application.properties: spring.kafka.topic.compaction equals "true"`.
 pub fn check(c: &Check) -> String {
-    let verb = match c.file {
-        FileCheck::Exists => "exists",
-        FileCheck::Absent => "absent",
-    };
-    let what = match &c.glob {
-        Some(g) => format!("glob {g}"),
-        None => c.path.join(" | "),
-    };
-    format!("file {verb}: {what}")
+    match c {
+        Check::File(f) => {
+            let verb = match f.file {
+                FileCheck::Exists => "exists",
+                FileCheck::Absent => "absent",
+            };
+            let what = match &f.glob {
+                Some(g) => format!("glob {g}"),
+                None => f.path.join(" | "),
+            };
+            format!("file {verb}: {what}")
+        }
+        Check::Config(c) => {
+            let wants = match (&c.equals, &c.matches) {
+                _ if c.absent => "absent".to_string(),
+                (Some(e), _) => format!("equals {e:?}"),
+                (_, Some(m)) => format!("matches {m:?}"),
+                (None, None) => "exists".to_string(),
+            };
+            format!("config {}: {} {wants}", c.config.join(" | "), c.at)
+        }
+    }
 }
 
 /// A selector in one line, as the flags that would write it: `--topic service --archived
@@ -406,22 +420,50 @@ mod tests {
 
     #[test]
     fn a_check_and_a_selector_read_in_one_line() {
-        use repoplane_proto::rule::{Check, FileCheck};
-        let paths = Check {
+        use repoplane_proto::rule::{Check, Config, File, FileCheck};
+        let paths = Check::File(File {
             file: FileCheck::Exists,
             path: vec!["CODEOWNERS".into(), ".github/CODEOWNERS".into()],
             glob: None,
-        };
+        });
         assert_eq!(
             check(&paths),
             "file exists: CODEOWNERS | .github/CODEOWNERS"
         );
-        let glob = Check {
+        let glob = Check::File(File {
             file: FileCheck::Absent,
             path: vec![],
             glob: Some("**/.env".into()),
-        };
+        });
         assert_eq!(check(&glob), "file absent: glob **/.env");
+        let kafka = Config {
+            config: vec!["application.yaml".into(), "application.properties".into()],
+            at: "spring.kafka.topic.compaction".into(),
+            equals: Some("true".into()),
+            matches: None,
+            absent: false,
+        };
+        assert_eq!(
+            check(&Check::Config(kafka.clone())),
+            r#"config application.yaml | application.properties: spring.kafka.topic.compaction equals "true""#
+        );
+        let node = Config {
+            config: vec!["package.json".into()],
+            at: "engines.node".into(),
+            equals: None,
+            matches: Some("^22".into()),
+            ..kafka.clone()
+        };
+        assert_eq!(
+            check(&Check::Config(node)),
+            r#"config package.json: engines.node matches "^22""#
+        );
+        let debug = Config {
+            equals: None,
+            absent: true,
+            ..kafka
+        };
+        assert!(check(&Check::Config(debug)).ends_with("compaction absent"));
         assert_eq!(selector(&Selector::default()), "all");
         let s = Selector {
             topic: vec!["service".into()],

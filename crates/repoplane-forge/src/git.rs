@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use futures::stream::{self, StreamExt};
+use repoplane_proto::scan::{Blob, MAX_FILE_BYTES};
 use tokio::process::Command;
 
 use crate::error::{Class, ForgeError};
@@ -106,6 +107,9 @@ pub enum Tree {
     At {
         commit: String,
         entries: Vec<String>,
+        /// The files asked for that the tree holds, read: what a config check evaluates. They
+        /// stay in the worker.
+        blobs: Vec<(String, Blob)>,
     },
     /// The repository has no commit, or names no default branch: the empty tree.
     Empty,
@@ -118,12 +122,15 @@ pub enum Tree {
 }
 
 /// The tree at the tip of `branch` on `url`: fetched at depth 1 into a scratch bare repository
-/// that is deleted after, and listed with `ls-tree`. Nothing is checked out, and no file is
-/// read: a file check needs the paths of the files only.
+/// that is deleted after, and listed with `ls-tree`. Nothing is checked out. The files in
+/// `read` that the tree holds are read from it (a file check needs the paths only; a config
+/// check, the files it names): one over [`MAX_FILE_BYTES`] or a symbolic link is said to be,
+/// not read.
 pub async fn fetch_tree(
     forge: &'static str,
     remote: &Remote,
     auth: Option<&GitAuth>,
+    read: &[String],
 ) -> Result<Tree, ForgeError> {
     let Some(refname) = remote.refname() else {
         return absent(forge, remote, auth).await; // no branch recorded: none to fetch
@@ -208,6 +215,7 @@ pub async fn fetch_tree(
         "ls-tree".into(),
         "-r".into(),
         "-z".into(),
+        "-l".into(),
         commit.clone(),
     ])
     .output()
@@ -216,18 +224,55 @@ pub async fn fetch_tree(
     if !listed.status.success() {
         return Err(ForgeError::protocol(forge, "git ls-tree failed"));
     }
-    // `<mode> <type> <object>\t<path>`: `-r` lists blobs and submodules (commits), never trees.
-    let entries = listed
-        .stdout
-        .split(|b| *b == 0)
-        .filter_map(|e| {
-            let tab = e.iter().position(|b| *b == b'\t')?;
-            let (meta, path) = (&e[..tab], &e[tab + 1..]);
-            (meta.split(|b| *b == b' ').nth(1) == Some(b"blob"))
-                .then(|| String::from_utf8_lossy(path).into_owned())
-        })
-        .collect();
-    Ok(Tree::At { commit, entries })
+    // `<mode> <type> <object> <size>\t<path>`, the size padded with blanks: `-r` lists blobs
+    // and submodules (commits), never trees.
+    let mut entries = Vec::new();
+    let mut blobs = Vec::new();
+    for e in listed.stdout.split(|b| *b == 0) {
+        let Some(tab) = e.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&e[..tab]);
+        let path = String::from_utf8_lossy(&e[tab + 1..]).into_owned();
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some("blob"), Some(object), Some(size)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if read.contains(&path) {
+            let blob = match (mode, size.parse::<u64>()) {
+                ("120000", _) => Blob::Link,
+                (_, Ok(n)) if n <= MAX_FILE_BYTES => {
+                    Blob::Bytes(cat_blob(&run, forge, object).await?)
+                }
+                _ => Blob::TooLarge,
+            };
+            blobs.push((path.clone(), blob));
+        }
+        entries.push(path);
+    }
+    Ok(Tree::At {
+        commit,
+        entries,
+        blobs,
+    })
+}
+
+/// A blob's bytes, from the scratch repository.
+async fn cat_blob(
+    run: &impl Fn(Vec<String>) -> Command,
+    forge: &'static str,
+    object: &str,
+) -> Result<Vec<u8>, ForgeError> {
+    let out = run(vec!["cat-file".into(), "blob".into(), object.into()])
+        .output()
+        .await
+        .map_err(|e| ForgeError::Config(format!("cannot run git: {e}")))?;
+    if !out.status.success() {
+        return Err(ForgeError::protocol(forge, "git cat-file failed"));
+    }
+    Ok(out.stdout)
 }
 
 /// The tip of `branch` on `url`, or what stood in the way.
@@ -555,6 +600,53 @@ mod tests {
         }
     }
 
+    /// A config check's files are read from the fetched tree: their bytes, or that one is a
+    /// link or too large; a path the tree does not hold, or holds as a directory, is not read.
+    #[tokio::test]
+    async fn a_fetch_reads_the_files_asked_for() {
+        let (dir, url, _) = repository();
+        let work = dir.path().join("work");
+        let res = work.join("src/main/resources");
+        std::fs::create_dir_all(&res).unwrap();
+        let props = "spring.kafka.topic.compaction=true\n";
+        std::fs::write(res.join("application.properties"), props).unwrap();
+        std::os::unix::fs::symlink("application.properties", res.join("application.yaml")).unwrap();
+        let big = vec![b'#'; MAX_FILE_BYTES as usize + 1];
+        std::fs::write(work.join("big.json"), &big).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "config"]);
+        git(&work, &["push", "-q", "../bare.git", "main"]);
+        let read: Vec<String> = [
+            "src/main/resources/application.properties",
+            "src/main/resources/application.yaml",
+            "big.json",
+            "missing.json",
+            "src/main",
+        ]
+        .map(String::from)
+        .to_vec();
+        let Tree::At { blobs, .. } = fetch_tree("t", &at(&url, "main"), None, &read)
+            .await
+            .unwrap()
+        else {
+            panic!("a tree")
+        };
+        assert_eq!(
+            blobs,
+            [
+                ("big.json".to_string(), Blob::TooLarge),
+                (
+                    "src/main/resources/application.properties".to_string(),
+                    Blob::Bytes(props.as_bytes().to_vec())
+                ),
+                (
+                    "src/main/resources/application.yaml".to_string(),
+                    Blob::Link
+                ),
+            ]
+        );
+    }
+
     /// A fetch lists the files at the branch's tip, links included, never a directory nor a
     /// submodule; a branch the repository does not have, an empty repository and none are told
     /// apart.
@@ -570,25 +662,36 @@ mod tests {
         git(&work, &["update-index", "--add", "--cacheinfo", &gitlink]);
         git(&work, &["commit", "-q", "-m", "owners"]);
         git(&work, &["push", "-q", "../bare.git", "main"]);
-        let Tree::At { commit, entries } = fetch_tree("t", &at(&url, "main"), None).await.unwrap()
+        let Tree::At {
+            commit,
+            entries,
+            blobs,
+        } = fetch_tree("t", &at(&url, "main"), None, &[]).await.unwrap()
         else {
             panic!("a tree")
         };
         assert_ne!(commit, sha, "the tip, not the first commit");
         assert_eq!(entries, [".github/CODEOWNERS", "CODEOWNERS", "README.md"]);
+        assert!(blobs.is_empty(), "nothing read that was not asked for");
         assert_eq!(
-            fetch_tree("t", &at(&url, "trunk"), None).await.unwrap(),
+            fetch_tree("t", &at(&url, "trunk"), None, &[])
+                .await
+                .unwrap(),
             Tree::MissingBranch
         );
         git(dir.path(), &["init", "-q", "--bare", "empty.git"]);
         let empty = url::Url::from_file_path(dir.path().join("empty.git")).unwrap();
         assert_eq!(
-            fetch_tree("t", &at(&empty, "main"), None).await.unwrap(),
+            fetch_tree("t", &at(&empty, "main"), None, &[])
+                .await
+                .unwrap(),
             Tree::Empty
         );
         let none = url::Url::from_file_path(dir.path().join("none.git")).unwrap();
         assert_eq!(
-            fetch_tree("t", &at(&none, "main"), None).await.unwrap(),
+            fetch_tree("t", &at(&none, "main"), None, &[])
+                .await
+                .unwrap(),
             Tree::Gone
         );
     }
@@ -627,11 +730,11 @@ mod tests {
             "no branch recorded, but commits there now"
         );
         assert_eq!(
-            fetch_tree("t", &unnamed(&url), None).await.unwrap(),
+            fetch_tree("t", &unnamed(&url), None, &[]).await.unwrap(),
             Tree::MissingBranch
         );
         assert_eq!(
-            fetch_tree("t", &unnamed(&empty), None).await.unwrap(),
+            fetch_tree("t", &unnamed(&empty), None, &[]).await.unwrap(),
             Tree::Empty
         );
 

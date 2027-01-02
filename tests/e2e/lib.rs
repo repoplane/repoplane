@@ -338,6 +338,24 @@ impl ForgeSide {
         from: &str,
         to: &str,
     ) -> anyhow::Result<String> {
+        let stamp = format!(
+            "pushed by the repoplane e2e suite\n{:?}\n",
+            std::time::SystemTime::now()
+        );
+        self.push_files(fleet, fleet_path, from, to, &[("E2E.md", &stamp)])
+            .await
+    }
+
+    /// Pushes one new commit that writes `files` (path from the root, content), made on top of
+    /// `from`, to the branch `to`, and returns its id.
+    pub async fn push_files(
+        &self,
+        fleet: &str,
+        fleet_path: &str,
+        from: &str,
+        to: &str,
+        files: &[(&str, &str)],
+    ) -> anyhow::Result<String> {
         let env = self.env(fleet)?;
         let remote = env
             .forge
@@ -359,14 +377,14 @@ impl ForgeSide {
             ],
         )
         .await?;
-        std::fs::write(
-            work.join("E2E.md"),
-            format!(
-                "pushed by the repoplane e2e suite\n{:?}\n",
-                std::time::SystemTime::now()
-            ),
-        )?;
-        git(&remote, &work, &["add", "E2E.md"]).await?;
+        for (path, content) in files {
+            let file = work.join(path);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, content)?;
+            git(&remote, &work, &["add", path]).await?;
+        }
         git(
             &remote,
             &work,

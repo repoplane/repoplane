@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ForgeKind;
 use crate::api::RunStatus;
+use crate::config::{self, Format};
 use crate::id::{ConnectionId, RuleId, RuleVersionId, ScanId};
-use crate::rule::{Check, FileCheck};
+use crate::rule::{Check, Config, File, FileCheck};
 
 /// The most rules one scan evaluates.
 pub const MAX_RULES: usize = 100;
@@ -110,6 +111,38 @@ pub mod reason {
     pub const FETCH_TIMEOUT: &str = "fetch_timeout";
     /// A check of an evaluator version this worker does not implement.
     pub const EVALUATOR_UNSUPPORTED: &str = "evaluator_unsupported";
+    /// `config`: none of the files is in the tree.
+    pub const FILE_NOT_FOUND: &str = "file_not_found";
+    /// `config`: a file is there, and none of them sets the key.
+    pub const KEY_NOT_FOUND: &str = "key_not_found";
+    /// `config … absent`: a file sets the key.
+    pub const KEY_FOUND: &str = "key_found";
+    /// `config … equals|matches`: the value's text is not what the check wants.
+    pub const VALUE_MISMATCH: &str = "value_mismatch";
+    /// `config … equals|matches`: the key holds a map, a list or null, which has no text.
+    pub const NOT_A_SCALAR: &str = "not_a_scalar";
+    /// `config` (an error): the file does not parse as its extension says.
+    pub const PARSE_ERROR: &str = "parse_error";
+    /// `config` (an error): the file is larger than the worker reads.
+    pub const FILE_TOO_LARGE: &str = "file_too_large";
+    /// `config` (an error): the path is a symbolic link, which is not followed.
+    pub const NOT_A_REGULAR_FILE: &str = "not_a_regular_file";
+    /// `config` (an error): the worker did not read a file the check named.
+    pub const FILE_NOT_READ: &str = "file_not_read";
+}
+
+/// The most of a file a config check reads: a larger one is an error, not a guess.
+pub const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// A file a config check named, as the worker read it from the tree. It stays in the worker:
+/// only the verdict leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blob {
+    Bytes(Vec<u8>),
+    /// Over [`MAX_FILE_BYTES`].
+    TooLarge,
+    /// A symbolic link: what it points at is not read.
+    Link,
 }
 
 /// The most bytes of evidence, as JSON, that a verdict's path or reason, or an unread HEAD's
@@ -175,10 +208,19 @@ impl Verdict {
     }
 }
 
-/// Evaluates a check against the files of a tree, by their paths from the root (a directory is
-/// not one). One of `path` there, or a file the glob matches, is what `exists` wants and
-/// `absent` does not; the evidence is the first such path.
-pub fn evaluate(check: &Check, files: &[String]) -> Verdict {
+/// Evaluates a check against a tree: the paths of its files (a directory is not one), and the
+/// files its config checks named, as read.
+pub fn evaluate(check: &Check, files: &[String], blobs: &[(String, Blob)]) -> Verdict {
+    match check {
+        Check::File(f) => evaluate_file(f, files),
+        Check::Config(c) => evaluate_config(c, files, blobs),
+    }
+    .bounded()
+}
+
+/// One of `path` there, or a file the glob matches, is what `exists` wants and `absent` does
+/// not; the evidence is the first such path.
+fn evaluate_file(check: &File, files: &[String]) -> Verdict {
     let hit = match &check.glob {
         Some(g) => {
             let glob = Glob::new(g);
@@ -191,12 +233,63 @@ pub fn evaluate(check: &Check, files: &[String]) -> Verdict {
         (FileCheck::Exists, None) => (Outcome::Fail, Some(reason::NOT_FOUND)),
         (FileCheck::Absent, Some(_)) => (Outcome::Fail, Some(reason::FOUND)),
     };
+    verdict(outcome, reason, hit)
+}
+
+/// The files in the order written: one not in the tree is skipped, and the first that sets the
+/// key decides. A file that could not be read or parsed stops there, as an error: whether it
+/// sets the key is not known. The evidence is the file that decided, never its content.
+fn evaluate_config(check: &Config, files: &[String], blobs: &[(String, Blob)]) -> Verdict {
+    let mut found_a_file = false;
+    for path in check.config.iter().filter(|p| files.contains(p)) {
+        found_a_file = true;
+        let error = |why| verdict(Outcome::Error, Some(why), Some(path.clone()));
+        let node = match blobs.iter().find(|(p, _)| p == path).map(|(_, b)| b) {
+            Some(Blob::Bytes(bytes)) => match Format::of(path).map(|f| config::parse(f, bytes)) {
+                Some(Ok(node)) => node,
+                _ => return error(reason::PARSE_ERROR),
+            },
+            Some(Blob::TooLarge) => return error(reason::FILE_TOO_LARGE),
+            Some(Blob::Link) => return error(reason::NOT_A_REGULAR_FILE),
+            // The worker reads every file its checks name: one it has not is a bug, said as
+            // an error (tried again next scan), never as a verdict.
+            None => return error(reason::FILE_NOT_READ),
+        };
+        let Some(value) = config::lookup(&node, &check.at) else {
+            continue;
+        };
+        // The value's text against what the check wants; a key without text has no match.
+        let text_is = |want: &dyn Fn(&str) -> bool| match value.text() {
+            Some(t) if want(t) => (Outcome::Pass, None),
+            Some(_) => (Outcome::Fail, Some(reason::VALUE_MISMATCH)),
+            None => (Outcome::Fail, Some(reason::NOT_A_SCALAR)),
+        };
+        let (outcome, why) = match (&check.equals, &check.matches) {
+            _ if check.absent => (Outcome::Fail, Some(reason::KEY_FOUND)),
+            (Some(e), _) => text_is(&|t| t == e),
+            // Applying the rule compiled it already, with the same limit: a pattern that no
+            // longer compiles is one this worker cannot evaluate.
+            (_, Some(m)) => match crate::rule::regex(m) {
+                Ok(re) => text_is(&|t| re.is_match(t)),
+                Err(_) => return error(reason::EVALUATOR_UNSUPPORTED),
+            },
+            (None, None) => (Outcome::Pass, None),
+        };
+        return verdict(outcome, why, Some(path.clone()));
+    }
+    match (check.absent, found_a_file) {
+        (true, _) => verdict(Outcome::Pass, None, None),
+        (false, false) => verdict(Outcome::Fail, Some(reason::FILE_NOT_FOUND), None),
+        (false, true) => verdict(Outcome::Fail, Some(reason::KEY_NOT_FOUND), None),
+    }
+}
+
+fn verdict(outcome: Outcome, reason: Option<&str>, path: Option<String>) -> Verdict {
     Verdict {
         outcome,
         reason: reason.map(str::to_string),
-        path: hit,
+        path,
     }
-    .bounded()
 }
 
 /// A glob, read once and matched against many paths, segment by segment: `**` is any number of
@@ -566,50 +659,197 @@ mod tests {
     #[test]
     fn a_file_check_reads_the_tree() {
         let tree = entries(&["README.md", "src/.env", ".github/CODEOWNERS"]);
-        let exists = |path: &[&str]| Check {
-            file: FileCheck::Exists,
-            path: entries(path),
-            glob: None,
+        let exists = |path: &[&str]| {
+            Check::File(File {
+                file: FileCheck::Exists,
+                path: entries(path),
+                glob: None,
+            })
         };
-        let v = evaluate(&exists(&["CODEOWNERS", ".github/CODEOWNERS"]), &tree);
+        let v = evaluate(&exists(&["CODEOWNERS", ".github/CODEOWNERS"]), &tree, &[]);
         assert_eq!(v.outcome, Outcome::Pass);
         assert_eq!(v.path.as_deref(), Some(".github/CODEOWNERS"));
-        let v = evaluate(&exists(&["CODEOWNERS"]), &tree);
+        let v = evaluate(&exists(&["CODEOWNERS"]), &tree, &[]);
         assert_eq!(
             (v.outcome, v.reason.as_deref(), v.path),
             (Outcome::Fail, Some(reason::NOT_FOUND), None)
         );
         // A directory is not a file: `src` holds one, and is neither.
-        assert_eq!(evaluate(&exists(&["src"]), &tree).outcome, Outcome::Fail);
-        let dir = |file| Check {
-            file,
-            path: vec![],
-            glob: Some("src".into()),
+        assert_eq!(
+            evaluate(&exists(&["src"]), &tree, &[]).outcome,
+            Outcome::Fail
+        );
+        let dir = |file| {
+            Check::File(File {
+                file,
+                path: vec![],
+                glob: Some("src".into()),
+            })
         };
         assert_eq!(
-            evaluate(&dir(FileCheck::Exists), &tree).outcome,
+            evaluate(&dir(FileCheck::Exists), &tree, &[]).outcome,
             Outcome::Fail
         );
         assert_eq!(
-            evaluate(&dir(FileCheck::Absent), &tree).outcome,
+            evaluate(&dir(FileCheck::Absent), &tree, &[]).outcome,
             Outcome::Pass
         );
 
-        let absent = Check {
+        let absent = Check::File(File {
             file: FileCheck::Absent,
             path: vec![],
             glob: Some("**/.env".into()),
-        };
-        let v = evaluate(&absent, &tree);
+        });
+        let v = evaluate(&absent, &tree, &[]);
         assert_eq!(
             (v.outcome, v.reason.as_deref(), v.path.as_deref()),
             (Outcome::Fail, Some(reason::FOUND), Some("src/.env"))
         );
         // The empty tree: nothing exists, everything is absent.
-        assert_eq!(evaluate(&absent, &[]).outcome, Outcome::Pass);
+        assert_eq!(evaluate(&absent, &[], &[]).outcome, Outcome::Pass);
         assert_eq!(
-            evaluate(&exists(&["README.md"]), &[]).outcome,
+            evaluate(&exists(&["README.md"]), &[], &[]).outcome,
             Outcome::Fail
+        );
+    }
+
+    fn kafka(assert: &str) -> Check {
+        let check = format!(
+            r#"{{"config": ["app/application.yaml", "app/application.properties"],
+                 "at": "spring.kafka.topic.compaction"{assert}}}"#
+        );
+        serde_json::from_str::<Check>(&check)
+            .unwrap()
+            .canonical()
+            .unwrap()
+    }
+
+    fn bytes(s: &str) -> Blob {
+        Blob::Bytes(s.as_bytes().to_vec())
+    }
+
+    fn run(check: &Check, files: &[(&str, Blob)]) -> (Outcome, Option<String>, Option<String>) {
+        let names: Vec<String> = files.iter().map(|(p, _)| p.to_string()).collect();
+        let blobs: Vec<(String, Blob)> = files
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.clone()))
+            .collect();
+        let v = evaluate(check, &names, &blobs);
+        (v.outcome, v.reason, v.path)
+    }
+
+    fn says(
+        outcome: Outcome,
+        reason: Option<&str>,
+        path: Option<&str>,
+    ) -> (Outcome, Option<String>, Option<String>) {
+        (
+            outcome,
+            reason.map(str::to_string),
+            path.map(str::to_string),
+        )
+    }
+
+    const YAML: &str = "app/application.yaml";
+    const PROPS: &str = "app/application.properties";
+
+    #[test]
+    fn a_config_check_gives_each_verdict() {
+        let equals = kafka(r#", "equals": "true""#);
+        let on = "spring:\n  kafka:\n    topic:\n      compaction: true\n";
+        assert_eq!(
+            run(&equals, &[(YAML, bytes(on))]),
+            says(Outcome::Pass, None, Some(YAML))
+        );
+        let off = "spring.kafka.topic.compaction=false\n";
+        assert_eq!(
+            run(&equals, &[(PROPS, bytes(off))]),
+            says(Outcome::Fail, Some(reason::VALUE_MISMATCH), Some(PROPS))
+        );
+        let nested = "spring:\n  kafka:\n    topic:\n      compaction:\n        a: 1\n";
+        assert_eq!(
+            run(&equals, &[(YAML, bytes(nested))]),
+            says(Outcome::Fail, Some(reason::NOT_A_SCALAR), Some(YAML))
+        );
+        assert_eq!(
+            run(&equals, &[(YAML, bytes("other: 1\n"))]),
+            says(Outcome::Fail, Some(reason::KEY_NOT_FOUND), None)
+        );
+        assert_eq!(
+            run(&equals, &[("README.md", bytes(""))]),
+            says(Outcome::Fail, Some(reason::FILE_NOT_FOUND), None)
+        );
+        let matches = kafka(r#", "matches": "^(true|yes)$""#);
+        assert_eq!(run(&matches, &[(YAML, bytes(on))]).0, Outcome::Pass);
+        let exists = kafka("");
+        assert_eq!(run(&exists, &[(PROPS, bytes(off))]).0, Outcome::Pass);
+        let null = "spring.kafka.topic.compaction:\n";
+        assert_eq!(
+            run(&exists, &[(YAML, bytes(null))]).0,
+            Outcome::Pass,
+            "null is set"
+        );
+        assert_eq!(
+            run(&equals, &[(YAML, bytes(null))]),
+            says(Outcome::Fail, Some(reason::NOT_A_SCALAR), Some(YAML))
+        );
+        let absent = kafka(r#", "absent": true"#);
+        assert_eq!(
+            run(&absent, &[(PROPS, bytes(off))]),
+            says(Outcome::Fail, Some(reason::KEY_FOUND), Some(PROPS))
+        );
+        assert_eq!(
+            run(&absent, &[(YAML, bytes("other: 1\n"))]).0,
+            Outcome::Pass
+        );
+        assert_eq!(run(&absent, &[]).0, Outcome::Pass, "no file sets it");
+    }
+
+    /// Spring reads either file: the first written that sets the key decides, one that does
+    /// not is passed over, one that is not there is skipped.
+    #[test]
+    fn the_first_file_that_sets_the_key_decides() {
+        let equals = kafka(r#", "equals": "true""#);
+        let yes = "spring.kafka.topic.compaction=true\n";
+        let no = "spring:\n  kafka.topic.compaction: false\n";
+        assert_eq!(
+            run(&equals, &[(YAML, bytes(no)), (PROPS, bytes(yes))]),
+            says(Outcome::Fail, Some(reason::VALUE_MISMATCH), Some(YAML))
+        );
+        assert_eq!(
+            run(
+                &equals,
+                &[(YAML, bytes("server.port: 80\n")), (PROPS, bytes(yes))]
+            ),
+            says(Outcome::Pass, None, Some(PROPS))
+        );
+        assert_eq!(
+            run(&equals, &[(PROPS, bytes(yes))]),
+            says(Outcome::Pass, None, Some(PROPS))
+        );
+    }
+
+    /// What cannot be read is an error (tried again next scan), naming the file: whether it
+    /// sets the key is not known, so a later file does not decide.
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error() {
+        let equals = kafka(r#", "equals": "true""#);
+        let yes = bytes("spring.kafka.topic.compaction=true\n");
+        for (blob, why) in [
+            (bytes("spring: [\n"), reason::PARSE_ERROR),
+            (Blob::TooLarge, reason::FILE_TOO_LARGE),
+            (Blob::Link, reason::NOT_A_REGULAR_FILE),
+        ] {
+            assert_eq!(
+                run(&equals, &[(YAML, blob), (PROPS, yes.clone())]),
+                says(Outcome::Error, Some(why), Some(YAML))
+            );
+        }
+        // Listed in the tree, never read: a worker bug, said as an error, never a verdict.
+        let v = evaluate(&equals, &[YAML.to_string()], &[]);
+        assert_eq!(
+            (v.outcome, v.reason.as_deref()),
+            (Outcome::Error, Some(reason::FILE_NOT_READ))
         );
     }
 }

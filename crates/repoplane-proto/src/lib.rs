@@ -2,6 +2,7 @@
 //! values that cross a Temporal activity. No I/O lives here.
 
 pub mod api;
+pub mod config;
 pub mod forge;
 pub mod id;
 pub mod inventory;

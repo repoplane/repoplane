@@ -149,6 +149,11 @@ async fn inventory() {
         ),
         ("topic changed", true, Box::pin(topic_changed(&s))),
         ("commit pushed", true, Box::pin(commit_pushed(&s))),
+        (
+            "a config check reads Spring's yaml or properties",
+            local,
+            Box::pin(config_checks(&s)),
+        ),
         ("archived", true, Box::pin(archived(&s))),
         (
             "a new default branch clears the recorded HEAD",
@@ -604,16 +609,34 @@ async fn check_rules(s: &Suite) -> anyhow::Result<()> {
         t.iter()
             .any(|p| p.rsplit('/').next() == Some("package.json"))
     });
+    // A config check, read here with serde_json from the fleets' own files: a root
+    // package.json with a name passes, anything else fails.
+    let unnamed: std::collections::BTreeSet<String> = want
+        .iter()
+        .filter(|(_, e)| !e.unreadable)
+        .filter(|(name, e)| {
+            let root = repoplane_e2e::fleets_dir()
+                .join(e.fleet)
+                .join("repos")
+                .join(&e.fleet_path);
+            let named = std::fs::read(root.join("package.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.get("name").is_some());
+            empty.contains(*name) || !named
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     anyhow::ensure!(
-        !no_readme.is_empty() && !package.is_empty(),
-        "the fleets give both rules failures"
+        !no_readme.is_empty() && !package.is_empty() && unnamed.len() < want.len(),
+        "the fleets give the rules failures, and a pass"
     );
 
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("rules.yaml");
     std::fs::write(
         &file,
-        "- name: e2e-readme\n  check: { file: exists, path: README.md }\n- name: e2e-no-package\n  check: { file: absent, glob: \"**/package.json\" }\n",
+        "- name: e2e-readme\n  check: { file: exists, path: README.md }\n- name: e2e-no-package\n  check: { file: absent, glob: \"**/package.json\" }\n- name: e2e-package-name\n  check: { config: package.json, at: name }\n",
     )?;
     let path = file.to_str().context("a temporary path in UTF-8")?;
     s.stack.cli(&["rule", "apply", "-f", path]).await?;
@@ -634,7 +657,11 @@ async fn check_rules(s: &Suite) -> anyhow::Result<()> {
     record::<repoplane_flow::ScanWorkflow>(s, &scan.id.to_string(), "scan").await?;
     let slice = format!("{}-slice-1", scan.id);
     record::<repoplane_flow::ScanSliceWorkflow>(s, &slice, "scan-slice").await?;
-    for (rule, expected) in [("e2e-readme", &no_readme), ("e2e-no-package", &package)] {
+    for (rule, expected) in [
+        ("e2e-readme", &no_readme),
+        ("e2e-no-package", &package),
+        ("e2e-package-name", &unnamed),
+    ] {
         let listed: std::collections::BTreeSet<String> = s
             .stack
             .cli_json::<Report<Repository>>(&[
@@ -690,8 +717,9 @@ async fn check_rules(s: &Suite) -> anyhow::Result<()> {
         "run show {code:?}:\n{table}"
     );
 
-    s.stack.cli(&["rule", "delete", "e2e-readme"]).await?;
-    s.stack.cli(&["rule", "delete", "e2e-no-package"]).await?;
+    for rule in ["e2e-readme", "e2e-no-package", "e2e-package-name"] {
+        s.stack.cli(&["rule", "delete", rule]).await?;
+    }
     Ok(())
 }
 
@@ -1824,6 +1852,92 @@ async fn commit_pushed(s: &Suite) -> anyhow::Result<()> {
         "head {:?}, want {sha}",
         c.head
     );
+    Ok(())
+}
+
+/// The Kafka case: a Spring service sets `spring.kafka.topic.compaction` in
+/// `application.yaml` or in `application.properties`, and the first of them that sets it
+/// decides. Pushed here (local only: it changes the forge), then checked: a pass, a mismatch
+/// the yaml decides although the properties would pass, and no file at all elsewhere. The
+/// evidence is a reason code and the file, never the value.
+async fn config_checks(s: &Suite) -> anyhow::Result<()> {
+    if s.side.sandbox != "local" {
+        eprintln!("skipped: only on the local sandbox");
+        return Ok(());
+    }
+    const YAML: &str = "src/main/resources/application.yaml";
+    const PROPS: &str = "src/main/resources/application.properties";
+    let on = "# kafka\nspring.kafka.topic.compaction=true\n";
+    let off = "spring:\n  kafka:\n    topic:\n      compaction: false\n";
+    s.side
+        .push_files("shapes", "compliant", "main", "main", &[(PROPS, on)])
+        .await?;
+    s.side
+        .push_files(
+            "shapes",
+            "scaffold",
+            "main",
+            "main",
+            &[(YAML, off), (PROPS, on)],
+        )
+        .await?;
+    s.stack.sync_heads(&s.connection, &[]).await?;
+
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("rules.yaml");
+    std::fs::write(
+        &file,
+        format!(
+            "- name: e2e-kafka\n  check:\n    config: [{YAML}, {PROPS}]\n    at: spring.kafka.topic.compaction\n    equals: true\n"
+        ),
+    )?;
+    let path = file.to_str().context("a temporary path in UTF-8")?;
+    s.stack.cli(&["rule", "apply", "-f", path]).await?;
+    let (code, _, err): (_, Report<Scan>, _) = s
+        .stack
+        .cli_exit(&[
+            "check",
+            s.connection.as_str(),
+            "--rule",
+            "e2e-kafka",
+            "--timeout",
+            "10m",
+        ])
+        .await?;
+    anyhow::ensure!(code == Some(0), "check: exit {code:?}\n{err}");
+
+    let repos = s
+        .stack
+        .cli_json::<Report<Repository>>(&["repo", "list", &s.connection, "--rule", "e2e-kafka"])
+        .await?
+        .items;
+    let verdict = |fleet_path: &str| -> anyhow::Result<_> {
+        let name = s.side.full_name(fleet_path);
+        let c = repos
+            .iter()
+            .find(|r| r.full_name == name)
+            .and_then(|r| r.check.clone())
+            .with_context(|| format!("{name}: no verdict"))?;
+        Ok((c.verdict, c.reason, c.path))
+    };
+    use repoplane_proto::scan::CheckVerdict::{Fail, Pass};
+    let text = |s: &str| Some(s.to_string());
+    anyhow::ensure!(
+        verdict("compliant")? == (Pass, None, text(PROPS)),
+        "compliant: {:?}",
+        verdict("compliant")?
+    );
+    anyhow::ensure!(
+        verdict("scaffold")? == (Fail, text("value_mismatch"), text(YAML)),
+        "scaffold: the yaml decides: {:?}",
+        verdict("scaffold")?
+    );
+    anyhow::ensure!(
+        verdict("billing-api")? == (Fail, text("file_not_found"), None),
+        "billing-api: {:?}",
+        verdict("billing-api")?
+    );
+    s.stack.cli(&["rule", "delete", "e2e-kafka"]).await?;
     Ok(())
 }
 
